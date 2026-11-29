@@ -57,6 +57,7 @@ def _app(monkeypatch=None):
     app = types.SimpleNamespace()
     app.q = _Q()
     app.ctrl = None
+    app.mtc = None                    # _adopt 位置感知（段采纳）触及
     app.juno_shift = 0
     app.ax_shift = 0
     app._juno_shift_at = 0.0
@@ -326,7 +327,8 @@ def test_switch_done_resets_before_goto(monkeypatch):
     ents = {"a": {"path": "/p2", "song_name": "S", "point": None,
                   "display": "S 段1"}}
     # 定位点条目：走 GOTO 分支
-    ents["a"]["point"] = {"id": "p1", "start": 10.0, "end": 90.0}
+    ents["a"]["point"] = {"id": "p1", "name": "段1",
+                          "start": 10.0, "end": 90.0}
     app._resolve_entry = lambda k: ents.get(k)
     app.watch = types.SimpleNamespace(
         reset=lambda: None, set_duration=lambda d, left=None: None,
@@ -369,8 +371,8 @@ def test_reload_entry_slots_never_resets(monkeypatch):
 def _adopt_app():
     app = _app()
     app.pl_keys = ["a", "b"]
-    ents = {"a": {"song_name": "X", "path": "/p1", "point": None},
-            "b": {"song_name": "Y", "path": "/p2", "point": None}}
+    ents = {"a": {"song_name": "X", "display": "X", "path": "/p1", "point": None},
+            "b": {"song_name": "Y", "display": "Y", "path": "/p2", "point": None}}
     app._resolve_entry = lambda k: ents.get(k)
     app.watch = types.SimpleNamespace(reset=lambda: None,
                                       set_duration=lambda d, left=None: None)

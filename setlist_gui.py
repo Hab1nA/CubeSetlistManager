@@ -476,9 +476,16 @@ def _reprobe(songs, durations, dur_src):
 
 
 
+def _score_name(entry):
+    """谱面服务器用名：定位点条目=点名本身（对端谱按点名键存），裸条目
+    =工程名。"""
+    return entry["point"]["name"] if entry["point"] else entry["display"]
+
+
 def _score_preload(app, song):
-    """谱面服务器当前歌名唯一写口（切歌完成/手动跟随/游离三路同源）：
-    歌名错=对端按错曲预载、cue 时放错谱。song=None=清空（不发请求）。"""
+    """谱面服务器当前条目名唯一写口（切歌完成/同工程切点/重启恢复/手动跟
+    随/游离同源）：名错=对端按错曲预载、cue 时放错谱。song=None=清空
+    （不发请求）。"""
     ss = getattr(app, "score_server", None)
     if ss is not None:
         ss.preload(song)
@@ -496,7 +503,6 @@ def _score_payload(app):
             "token": str(cfg.get("token") or ""),
             "note": ss.note if ss is not None else d["note"],
             "bars": ss.bars if ss is not None else d["bars"],
-            "active": bool(getattr(ss, "active", False)),
             "last": getattr(ss, "last", None)}
 
 
@@ -1202,9 +1208,9 @@ class App:
                         if e["point"] else None)
                     self.cur_song_path = e["path"]
                     self.cur_point_id = e["point"]["id"] if e["point"] else None
-                    # 重启恢复=当前歌已确认：补预载，否则首歌启动音符发出的
-                    # cue 不带歌名（对端按它自己的当前曲进，放错谱）
-                    _score_preload(self, e["song_name"])
+                    # 重启恢复=当前条目已确认：补预载，否则首歌启动音符发出
+                    # 的 cue 不带歌名（对端按它自己的当前曲进，放错谱）
+                    _score_preload(self, _score_name(e))
                     self.q.put("已恢复当前工程：《%s》" % name)
                     break
         self._probe_durations(songs)
@@ -1610,6 +1616,9 @@ class App:
             # 点粒度槽位随切点重装载（同工程≠同映射：每点可各配一组，
             # 11-13 真机翻案=此处漏装=踩钉/跳点后琴上仍发旧点音色）
             self._reload_entry_slots(entry)
+            # 谱面服务器条目名随切点同步：同工程切点也是「当前条目」变更，
+            # 不写=cue 带上一个条目的名（对端按错曲起拍）
+            _score_preload(self, _score_name(entry))
             if self.watch is not None:
                 self.watch.reset()  # 清推进闩
                 # 全帧先到又被本 reset 清掉（真机 11-20 症状：段头光标显
@@ -1667,10 +1676,10 @@ class App:
         entry = self._resolve_entry(key)
         if entry is None:
             return
-        # 谱面服务器歌名立即落账：后面 _read_span（网络盘整文件读）与两次
+        # 谱面服务器条目名立即落账：后面 _read_span（网络盘整文件读）与两次
         # load_slots 可能秒级，期间 DAW 里抢先起播的启动音符会带上一首的
-        # 歌名发 cue（对端放错谱）。project 已打开=当前歌确定，先记。
-        _score_preload(self, entry["song_name"])
+        # 歌名发 cue（对端放错谱）。project 已打开=当前条目确定，先记。
+        _score_preload(self, _score_name(entry))
         # 移调归零先于 GOTO：工程一开/光标一挪，Cubase 就把 CC16/17 追补
         # 成新位置的值；归零排在 GOTO 之后会把它盖回旧值（切歌后琴停在
         # 上一首的移调）。非定位点分支同样在慢 IO 之前归零。
@@ -1809,6 +1818,11 @@ class App:
             e = self._resolve_entry(cur_key)
             if e is not None and e["song_name"] == song["name"]:
                 self._reload_entry_slots(e)
+                # 谱面名随开关粒度翻转同步（pt↔裸名字不同）；同工程无自愈
+                # 路径（同 _points_sync_list 补写）。path 门同上：装载去同步
+                # 时写=给在播工程配错名
+                if e["path"] == self.cur_song_path:
+                    _score_preload(self, _score_name(e))
 
     def _check_goto_ack(self):
         """GOTO 无回执告警：发送 1.2 秒后时码位置无变化 → MMC 链路存疑。
@@ -1924,6 +1938,18 @@ class App:
             # 是在播点时 remap 落同歌首个条目，先按位置选段再重锚
             self._repick_cur_by_position(lib_key)
             self._sync_watch_span()
+            # 谱面名随定义变更同步：改当前点名字（恰好是对齐对端谱库的
+            # 时机）/删当前点重锚落点后，cue 带的条目名必须跟上——同工程
+            # 场景 _adopt 提前返回，无自愈路径，不写=cue 带旧名放错谱。
+            # path 门（同 _sync_watch_span 守卫）：指针与装载可去同步（在
+            # 播条目被移出节目单），不同步时写=给在播工程配错名
+            cur_key = (self.pl_keys[self.cur]
+                       if self.cur is not None and self.cur < len(self.pl_keys)
+                       else None)
+            e2 = self._resolve_entry(cur_key) if cur_key else None
+            if e2 is not None and e2["lib_key"] == lib_key \
+                    and e2["path"] == self.cur_song_path:
+                _score_preload(self, _score_name(e2))
         self._persist()
         return None
 
@@ -2399,7 +2425,33 @@ class App:
         if cur is not None and 0 <= cur < len(self.pl_keys):
             e = self._resolve_entry(self.pl_keys[cur])
             if e is not None:
-                ss.preload(e["song_name"])
+                ss.preload(_score_name(e))
+
+    def _score_cue_name(self):
+        """cue 即时名（启动音符命中时由翻谱口回调线程调用，只做记账级读）：
+        启动音符按演出惯例画在目标段区间内（段起点提前出声若干小节，
+        音符提前出声两小节），音符位置本身就是意图——**位置落在哪个段区
+        间内，即将进入的就是那个段**。注册名是预测（手开多段工程停在任意
+        段/拖回他段段头都会过期），信号时刻一律以反查为准。位置未知/不在
+        任何段内（空档/越界/音符画错）→ None=回落注册名。按已装载工程
+        （cur_song_path）反查而非指针——指针与装载可去同步。"""
+        pos = self.mtc.position() if self.mtc is not None else None
+        if pos is None or self.cur_song_path is None:
+            return None
+        lib_key = None
+        for key, s in self.by_key.items():
+            if s["path"] == self.cur_song_path:
+                lib_key = key
+                break
+        if lib_key is None:
+            return None
+        for k in self.pl_keys:
+            e = self._resolve_entry(k)
+            if e is not None and e["lib_key"] == lib_key \
+                    and e["point"] is not None \
+                    and points.contains(e["point"], pos):
+                return _score_name(e)
+        return None
 
     def _pedal_get_web(self):
         p = self.pedal
@@ -4029,27 +4081,42 @@ class App:
             return          # 当前条目（含定位点）即该工程：指针已对，不重采
         if changed:
             self._shift_reset()
+        # 命中按位置感知取段：多段工程标题只对得出工程名，播放列表序首个
+        # 只是猜——光标所在段（MTC 现值）先于首个；位置未知/段间空档回落
+        # 首个（同旧口径）。预载与指针在采纳时刻即对齐（分叉根修），名字
+        # 的最终权威仍是 cue 即时反查（_score_cue_name）
+        pos = self.mtc.position() if self.mtc is not None else None
+        hit = None
         for i, k in enumerate(self.pl_keys):
             e = self._resolve_entry(k)
-            if e is not None and e["song_name"] == name:
-                self.cur = i
-                with self._load_lock:   # 清空+代际递增原子化（同 _switch）
-                    self.slots = {}
-                    self.ax_slots = {}
-                    self.cur_point_id = None
-                    self._load_gen = getattr(self, "_load_gen", 0) + 1
-                    gen = self._load_gen
-                if e["point"] is not None and self.watch is not None \
-                        and self.cur_song_path != e["path"]:
-                    self.watch.reset()               # 跨工程采纳：旧工程绝对
-                    self.watch.set_duration(0, 0.0)  # 秒立即作废——装载 IO 窗
-                    #   口（网络盘秒级）内不得拿旧位置参与新工程对位/显示
-                self._adopted_load(k, gen)
-                # 手动跟随也是「当前歌」变更：cue 带错歌名=谱面放错，预载
-                # 与切歌路径同口径（工程内音色映射装载是另一回事）
-                _score_preload(self, name)
-                self.q.put("已跟随手动打开：《%s》" % name)
-                return
+            if e is None or e["song_name"] != name:
+                continue
+            if hit is None:
+                hit = (i, k, e)
+            if e["point"] is not None and pos is not None \
+                    and points.contains(e["point"], pos):
+                hit = (i, k, e)
+                break
+        if hit is not None:
+            i, k, e = hit
+            self.cur = i
+            with self._load_lock:   # 清空+代际递增原子化（同 _switch）
+                self.slots = {}
+                self.ax_slots = {}
+                self.cur_point_id = None
+                self._load_gen = getattr(self, "_load_gen", 0) + 1
+                gen = self._load_gen
+            if e["point"] is not None and self.watch is not None \
+                    and self.cur_song_path != e["path"]:
+                self.watch.reset()               # 跨工程采纳：旧工程绝对
+                self.watch.set_duration(0, 0.0)  # 秒立即作废——装载 IO 窗
+                #   口（网络盘秒级）内不得拿旧位置参与新工程对位/显示
+            self._adopted_load(k, gen)
+            # 手动跟随也是「当前条目」变更：cue 带错歌名=谱面放错，预载
+            # 与切歌路径同口径（定位点条目=点名）
+            _score_preload(self, _score_name(e))
+            self.q.put("已跟随手动打开：《%s》" % name)
+            return
         self.cur = None
         self.cur_song_path = None
         self.cur_point_id = None

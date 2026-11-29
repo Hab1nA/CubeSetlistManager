@@ -82,9 +82,44 @@ def test_cue_note_sends_cue_with_song_and_token(fake):
     path, tok, t1 = fake.got.get(timeout=2)
     assert path.startswith("/api/room/cue?bars=2&song=")
     assert tok == "tok"
-    assert t1 - t0 < 0.5                # 不进 100ms 组合窗口（余量防 CI 抖动）
+    assert t1 - t0 < 0.5                # 不进 100ms 组合窗口（余量防 CI 抽动）
     msgs = [logs.get(timeout=2) for _ in range(2)]
     assert "预载" in msgs[0] and "已送达" in msgs[1]
+
+
+def test_stale_preload_dropped(fake):
+    """快速连切：旧预载不得晚于 cue 到达（worker 串行可卡 2s 超时，cue 走
+    独立线程抢跑）——被更新的预载取代的 song 作业直接丢弃。"""
+    s, _logs = _make(fake)
+    s.preload("A")
+    s.preload("B")                     # A 还在队列里就被 B 取代
+    path, _tok, _ = fake.got.get(timeout=2)
+    assert "song=B" in path.replace("%20", " ")
+    # 队列排空后没有迟到的 A
+    assert fake.got.empty()
+
+
+def test_cue_name_provider_overrides_registry(fake):
+    """cue 即时名提供者（按音符位置反查）优先于注册名；缺席/给空/抛异常
+    都回落注册名——取名失败绝不丢 cue。"""
+    s, _logs = _make(fake)
+    s.preload("REG")
+    fake.got.get(timeout=2)                          # 吃掉预载
+    assert s.on_note(50, lambda: "DER")
+    path, _tok, _ = fake.got.get(timeout=2)
+    assert "song=DER" in path
+
+    def boom():
+        raise RuntimeError("x")
+    assert s.on_note(50, boom)                       # 提供者抛异常
+    path, _tok, _ = fake.got.get(timeout=2)
+    assert "song=REG" in path
+    assert s.on_note(50, lambda: None)              # 提供者给空
+    path, _tok, _ = fake.got.get(timeout=2)
+    assert "song=REG" in path
+    assert s.on_note(50)                             # 无提供者（lite 版）
+    path, _tok, _ = fake.got.get(timeout=2)
+    assert "song=REG" in path
 
 
 def test_custom_note_bars_and_no_song(fake):
@@ -165,7 +200,7 @@ def test_web_remote_routes_cue_note_before_turn_hub():
         def __init__(self):
             self.seen = []
 
-        def on_note(self, n):
+        def on_note(self, n, name=None):
             self.seen.append(n)
             return n == 50
 

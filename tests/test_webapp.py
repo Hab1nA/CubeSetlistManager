@@ -1596,7 +1596,8 @@ def test_score_payload_reads_runtime(monkeypatch):
     d = sg._score_payload(app)
     assert (d["url"], d["token"], d["note"], d["bars"]) == \
         ("http://h:1", "t", 52, 1)
-    assert d["active"] is True and d["last"]["msg"] == "m"
+    assert d["last"]["msg"] == "m"
+    assert "active" not in d            # 前端无消费者的死载荷已删
     # 手改坏段（非 dict）：回落默认值不炸
     monkeypatch.setattr(sg, "_load_config",
                         lambda: {"scoreServer": "bogus"})

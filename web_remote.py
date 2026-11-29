@@ -2713,9 +2713,11 @@ class WebRemote:
         # winmm 回调线程：只滤 note-on 入队，禁止重活（note_handler 铁律）
         if status & 0xF0 != 0x90 or d2 == 0:
             return
-        # 谱面服务器启动音符先于翻谱组合窗口：到达即发，不陪等 100ms
+        # 谱面服务器启动音符先于翻谱组合窗口：到达即发，不陪等 100ms；
+        # 名字按音符位置即时反查（_score_cue_name，缺席=回落注册名）
         score = getattr(self.app, "score_server", None)
-        if score is not None and score.on_note(d1):
+        if score is not None and score.on_note(
+                d1, getattr(self.app, "_score_cue_name", None)):
             return
         if self.hub is not None:
             self.hub.submit(d1)

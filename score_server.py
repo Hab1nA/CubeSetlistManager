@@ -107,13 +107,22 @@ class ScoreServer:
 
     # -- 入口 --
 
-    def on_note(self, note):
-        """winmm 回调线程：命中启动音符才入队，返回是否已消费。cue 走
-        **独立 worker**：预载（切歌时发）可能正卡在对端 2s 超时上，同队列
-        串行会让 cue 整段晚到——对端从收到才开始数拍，晚到=进歌晚。"""
+    def on_note(self, note, name=None):
+        """winmm 回调线程：命中启动音符才入队，返回是否已消费。name=即时
+        名提供者（App 按音符位置反查即将进入的段，None=用注册名）：注册名
+        是预测、可能过期，信号时刻以反查为准；提供者给空/抛异常回落注册
+        名——cue 绝不因取名失败而丢。cue 走 **独立 worker**：预载（切歌时
+        发）可能正卡在对端 2s 超时上，同队列串行会让 cue 整段晚到——对端
+        从收到才开始数拍，晚到=进歌晚。"""
         if self.active and note == self.note:
+            song = self.song
+            if name is not None:
+                try:
+                    song = name() or self.song
+                except Exception:
+                    pass
             threading.Thread(target=self._send_safe,
-                             args=(("cue", self.song, self._clock()),),
+                             args=(("cue", song, self._clock()),),
                              daemon=True).start()
             return True
         return False
@@ -134,6 +143,11 @@ class ScoreServer:
             job = self.q.get()
             if job is None:
                 return
+            # 过期预载直接丢（兑现队列注释的「song 可丢」）：快速连切时
+            # preload 在本队列串行（各可卡 2s 超时）而 cue 走独立线程抢跑，
+            # 旧 song 晚于 cue 到达会把对端的当前曲打回上一首
+            if job[0] == "song" and job[1] != self.song:
+                continue
             self._send_safe(job)
 
     def _send_safe(self, job):
