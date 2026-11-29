@@ -3815,3 +3815,181 @@ def test_ready_wait_does_not_block_watchdog(tmp_path):
         assert box.get("r") == "cancel"
     finally:
         oc.PRELOAD_READY_TIMEOUT = old
+
+
+def test_switch_msgs_for_matrix():
+    """带记账裁剪：冷启动全序列（与原 switch_msgs 逐条等价）、同 bank 同
+    模式只发 PC、跨模式必重发 BS（CC0/CC32 只作用于当前模式）、纯 PC
+    槽位不动记账、AX 无 SysEx、未知 MSB 无模式 SysEx。"""
+    cfg = dict(patchCh=1, perfCh=16, deviceId=0x10)
+    ax = dict(ch=3, ax=True)
+    slot = {"msb": 87, "lsb": 0, "pc": 5}
+    m, b, md = kbd_auto.switch_msgs_for(slot, cfg, None, None)
+    assert [(k, p) for k, p, _ in m] == \
+        [(k, p) for k, p, _ in kbd_auto.switch_msgs(slot, cfg)]
+    assert b == (87, 0, 0) and md == 0
+    m2, b2, md2 = kbd_auto.switch_msgs_for(slot, cfg, b, md)
+    assert m2 == [("short", 0xC0 | 5 << 8, 0)] and b2 == b and md2 == 0
+    # 跨模式：即使 bank 元组相同也必发 BS（Performance 组走 perfCh=16）
+    m3, b3, md3 = kbd_auto.switch_msgs_for({"msb": 85, "lsb": 64, "pc": 3},
+                                            cfg, b, md)
+    assert [k for k, _, _ in m3] == ["long", "short", "short", "short"]
+    assert m3[1][1] == 0xBF | 85 << 16
+    assert md3 == 1 and b3 == (85, 64, 15)
+    # 纯 PC 槽位：不动 bank/模式记账
+    mp, bp, mdp = kbd_auto.switch_msgs_for({"pc": 7}, cfg, b3, md3)
+    assert mp == [("short", 0xC0 | 7 << 8, 0)] and bp == b3 and mdp == 1
+    # AX：无 SysEx、模式记账透传、同 bank 裁剪
+    ma, ba, mda = kbd_auto.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 15},
+                                           ax, None, None)
+    assert [k for k, _, _ in ma] == ["short", "short", "short"]
+    assert mda is None and ba == (87, 1, 2)
+    ma2, ba2, _ = kbd_auto.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 16},
+                                           ax, ba, None)
+    assert ma2 == [("short", 0xC0 | 2 | 16 << 8, 0)] and ba2 == ba
+    # 未知 MSB：无模式 SysEx，mode 记账沿用
+    mu, _, mdu = kbd_auto.switch_msgs_for({"msb": 99, "lsb": 0, "pc": 1},
+                                          cfg, None, 0)
+    assert [k for k, _, _ in mu] == ["short", "short", "short"] and mdu == 0
+
+
+def test_send_slot_keep(monkeypatch):
+    """winmm 常驻句柄：复用只开一次、热拔设备号漂移弃旧开新、口消失/
+    BLE 分支/发送失败全路径弃句柄、句柄 0 合法（is not None 判）、
+    keep=None 保持一次性开-关原语义。"""
+    opened, closed, devs = [], [], [(0, "JUNO X")]
+
+    class _W:
+        @staticmethod
+        def midiOutShortMsg(h, p):
+            return 0
+
+    monkeypatch.setattr(kbd_auto, "all_out_devices", lambda: list(devs))
+    monkeypatch.setattr(mb, "open_out", lambda idx: (opened.append(idx)
+                                                     or idx, None))
+    monkeypatch.setattr(mb, "close_out", lambda h: closed.append(h))
+    monkeypatch.setattr(mb, "_winmm", _W())
+    cfg = dict(outHint="JUNO", dev=0)
+    msgs = [("short", 0xC0 | 5 << 8, 0)]
+    keep = {}
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
+    assert opened == [0] and closed == []      # 复用：只开一次，不关
+    devs[:] = [(1, "JUNO X")]                  # 热拔重插：设备号漂移
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
+    assert opened == [0, 1] and closed == [0]   # 弃旧开新
+    devs[:] = []                               # 输出口消失
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep)
+    assert closed == [0, 1] and not keep        # 常驻句柄弃（防死句柄复用）
+    # BLE 分支：先持 winmm 句柄再回落 BLE → winmm 句柄让位
+    devs[:] = [(2, "JUNO X")]
+    keep2 = {}
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep2) is None
+    ble = []
+    monkeypatch.setattr(kbd_auto, "_send_slot_ble",
+                        lambda d, m: ble.append(d) or None)
+    devs[:] = [("ble-1", "JUNO BLE")]
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep2) is None
+    assert ble == ["ble-1"] and closed == [0, 1, 2] and not keep2
+    # 句柄 0 合法：两次发送只开一次（真值判会把 0 当空反复重开）
+    devs[:] = [(2, "JUNO X")]
+    opened.clear()
+    monkeypatch.setattr(mb, "open_out", lambda idx: (opened.append(idx)
+                                                     or 0, None))
+    keep3 = {}
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3) is None
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3) is None
+    assert opened == [2] and keep3["h"] == 0
+    # 发送失败：常驻句柄弃
+    class _Bad:
+        @staticmethod
+        def midiOutShortMsg(h, p):
+            return 5
+
+    monkeypatch.setattr(mb, "_winmm", _Bad())
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3)
+    assert not keep3 and closed[-1] == 0
+    # keep=None：原一次性语义（每次开-关）
+    opened.clear()
+    monkeypatch.setattr(mb, "open_out", lambda idx: (opened.append(idx)
+                                                     or idx, None))
+    monkeypatch.setattr(mb, "_winmm", _W())
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs) is None
+    assert kbd_auto.send_slot(None, cfg, msgs=msgs) is None
+    assert opened == [2, 2] and closed[-2:] == [2, 2]
+
+
+def test_combo_ready_and_silence_parse():
+    """凑齐判定的充要特征 + turnSilenceMs 容错解析（bool/None/非数/
+    非有限回落默认，负数钳 0，超界钳 1000）。"""
+    ok = web_remote.combo_ready
+    assert ok({48, 72}) and ok({49, 81}) and ok({48, 72, 73, 81})
+    assert not ok({48}) and not ok({72}) and not ok({48, 49, 72})
+    ps = web_remote.parse_silence_ms
+    assert ps(50) == 50 and ps("80") == 80 and ps(0) == 0 and ps(50.7) == 50
+    assert ps(None) == 50 and ps(True) == 50 and ps(False) == 50
+    assert ps("abc") == 50 and ps(float("nan")) == 50
+    assert ps(-5) == 0 and ps(2000) == 1000 and ps(float("inf")) == 50
+
+
+def test_score_window_early_fire(monkeypatch):
+    """凑齐即判：合法组合静默 50ms 提前推（绝对窗未满即 fire——用冻结
+    时钟证明 fire 由静默路径而非窗口到期触发）；silence=0 完全不查
+    combo_ready（短路证明禁用路径）。"""
+    now = [0.0]
+    reports, pushed = [], []
+    reg = web_remote.DeviceRegistry(
+        [{"slot": 1, "name": "A", "ip": "192.168.137.2",
+          "enabled": True, "screen": {"w": 1000, "h": 500}}],
+        reports.append)
+    calls = {"n": 0}
+    orig_ready = web_remote.combo_ready
+
+    def counting(notes):
+        calls["n"] += 1
+        return orig_ready(notes)
+
+    monkeypatch.setattr(web_remote, "combo_ready", counting)
+    orig_push = web_remote.push_async
+    monkeypatch.setattr(web_remote, "push_async",
+                        lambda dev, d, port, rep: pushed.append(d))
+    hub = web_remote.ScoreTurnHub(reg, lambda: 8766, reports.append,
+                                  clock=lambda: now[0], silence=0.05)
+    try:
+        hub.submit(48)
+        time.sleep(0.02)            # 让 worker 先进入窗口等待
+        now[0] = 0.005
+        hub.submit(72)
+        assert _wait(lambda: pushed), "凑齐+静默后未提前推"
+        assert now[0] < web_remote.COMBO_WINDOW   # 绝对窗未满即推
+        assert calls["n"] > 0
+    finally:
+        hub.close()
+    # silence=0：短路不查 combo_ready（禁用提前判）
+    calls["n"] = 0
+    pushed2 = []
+    monkeypatch.setattr(web_remote, "push_async",
+                        lambda dev, d, port, rep: pushed2.append(d))
+    now[0] = 100.0
+    hub2 = web_remote.ScoreTurnHub(reg, lambda: 8766, reports.append,
+                                   clock=lambda: now[0], silence=0)
+    try:
+        hub2.submit(49)
+        time.sleep(0.02)
+        now[0] = 100.005
+        hub2.submit(72)
+        assert _wait(lambda: pushed2)    # 固定窗到期照常推（Empty 出窗）
+        assert calls["n"] == 0           # 禁用态从未走静默判定
+    finally:
+        hub2.close()
+        monkeypatch.setattr(web_remote, "push_async", orig_push)
+        monkeypatch.setattr(web_remote, "combo_ready", orig_ready)
+
+
+def _wait(cond, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()

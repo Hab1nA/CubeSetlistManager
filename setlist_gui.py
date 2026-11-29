@@ -625,6 +625,7 @@ class App:
         self._pending_switch = None     # 切换中用户点的下一首（完成后执行）
         self._switch_key = None         # 进行中切换的 key 快照
         self._kb_warned = set()         # 未配置音色音符的告警去重
+        self._pre_warned = set()        # 未配置预载槽位值的告警去重（同款）
         self.kb_err = ""                # 键盘自动化停用原因（监控栏显示）
         self._lib_query = ""        # 编排页搜索词（_lib_view 过滤）
         self._kb_last = "待机"      # 最近一次音色切换结果（web 键盘页显示）
@@ -706,6 +707,10 @@ class App:
         self._stall_wd.stop()       # 退出期心跳冻结不算停摆（假条目噪声）
         self._stack_sent.stop()     # 同理断掉栈哨兵计时窗
         self._stall_probe.stop()
+        for sw in (getattr(self, "switcher", None),
+                   getattr(self, "ax_switcher", None)):
+            if sw is not None and hasattr(sw, "stop"):
+                sw.stop()           # 常驻输出口随线程归还（不 stop=句柄悬到进程退）
         for closer in ((lambda: self.port.close()),
                        (lambda: self.kb_port.close()),
                        (lambda: self.clock_port.close()),
@@ -1458,6 +1463,11 @@ class App:
             if hit:                     # 不过「切歌中」门：新工程起播的补发不能丢
                 (self._juno_shift_set if hit[0] == "juno"
                  else self._ax_shift_set)(hit[1])
+                return
+            if d1 == kbd_auto.JUNO_PRELOAD_CC:
+                self._kb_preload("juno", d2)
+            elif d1 == kbd_auto.AX_PRELOAD_CC:
+                self._kb_preload("ax", d2)
             return
         if st not in (0x90, 0x80):
             return
@@ -1500,6 +1510,32 @@ class App:
                 self._kb_warned.add(d1)
                 self.q.put("音符 %s 未配置音色映射，在「编排」页录制"
                            % kbd_auto.note_name(d1))
+
+    def _kb_preload(self, inst, val):
+        """CC18/19 bank 预载（winmm 回调线程）：值=槽位音符号，命中映射即
+        提交 ToneSwitcher 预载（触发点只发 PC）。切歌中槽位已清空，静默
+        忽略——新工程起播时 Cubase 补发工程里的 CC，自然自愈。值不在
+        槽位音域（如轨复位发的 0/64）同样静默：不刷告警。"""
+        if self.ctrl is not None and self.ctrl.busy:
+            return
+        if inst == "juno":
+            if val not in kbd_auto.SLOT_NOTES:
+                return
+            slots, switcher = self.slots, self.switcher
+        else:
+            if val not in kbd_auto.AX_NOTES:
+                return
+            slots, switcher = self.ax_slots, self.ax_switcher
+        with self._load_lock:
+            slot = slots.get(val)
+            if not slot:
+                if val not in self._pre_warned:   # 循环补发同一告警只记一次
+                    self._pre_warned.add(val)
+                    self.q.put("预载值 %s 未配置音色映射，已忽略"
+                               % kbd_auto.note_name(val))
+                return
+            if switcher is not None:
+                switcher.submit_preload(slot, kbd_auto.note_name(val))
 
     def _on_kb_result(self, desc, err):
         """ToneSwitcher 线程回调：最近一次音色切换结果（只写属性）。
@@ -1584,6 +1620,7 @@ class App:
             self.cur_point_id = None
             self._load_gen = getattr(self, "_load_gen", 0) + 1
         self._kb_warned = set()
+        self._pre_warned = set()
         self.q.put("切换到《%s》…：%s"
                    % (entry["display"], "已排队" if via == "排队" else via))
         return True
@@ -1726,6 +1763,11 @@ class App:
             self.ax_slots = ax_slots
             self.cur_song_path = entry["path"]
             self.cur_point_id = pid
+        for sw in (getattr(self, "switcher", None),
+                   getattr(self, "ax_switcher", None)):
+            if sw:
+                sw.bump()   # 跨歌落位：作废旧歌在途请求+清 bank/模式记账
+                            # （_reload_entry_slots 同款；getattr 兼容测试桩）
         # 只走得到这里=工程关过重开（同工程 GOTO 不走此路）：旧歌移调不带进新歌
         # （真正归零已在 _switch_done 开头、慢 IO 与 GOTO 之前完成；
         #  此处不再重复——再发一次会把 Cubase 刚追补的新歌值盖回 0）
@@ -2830,6 +2872,12 @@ class App:
                 cap_old["closed"] = True
             else:
                 self._kbd_cap = None
+            # 录制=用户在真琴面板手切音色：琴上 bank/模式已被外部改动，
+            # 对应收发器记账作废（下一触发发全序列，不赌面板终态）
+            sw = getattr(self, "ax_switcher" if cap_old
+                         and cap_old.get("inst") == "ax" else "switcher", None)
+            if sw is not None and hasattr(sw, "reset"):
+                sw.reset()
             return None
         cfg = self.axcfg if inst == "ax" else self.jcfg
         cap = kbd_auto.SlotCapture()
@@ -3543,6 +3591,10 @@ class App:
                             (self.ax_switcher, self.axcfg)):
                 if sw is not None:
                     sw.submit_msgs(panic_quiet_msgs(cfg), "全停静音")
+                    if hasattr(sw, "reset"):
+                        sw.reset()  # 静场=琴可能被断电/面板改动，bank/模式
+                                    # 记账作废，下一触发发全序列（hasattr 兼
+                                    # 容测试桩；真类恒有）
             # 移调归零（跨歌同款：全停=两琴回安全态）。走带已被用户重新起播
             # 则不动：段内移调是此时应有的状态，归零=演出中错音。
             # 时码不可用（端口未配/从未收到 QF）=走带状态未知：不能按
@@ -3937,7 +3989,8 @@ class App:
                                mode=wc.get("mode"),
                                ip=str(wc.get("ip") or ""),
                                authToken=str(wc.get("authToken") or ""),
-                               hosts=tuple(wc.get("hosts") or ()))
+                               hosts=tuple(wc.get("hosts") or ()),
+                               turnSilenceMs=wc.get("turnSilenceMs"))
             except Exception as e:
                 self.q.put("移动端遥控应用失败：%s" % _err(e))
 

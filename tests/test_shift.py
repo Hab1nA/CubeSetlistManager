@@ -659,3 +659,129 @@ def test_shift_endpoint():
         assert code == 403
     finally:
         srv.shutdown()
+
+
+# ---- CC18/19 bank 预载：管线（模式门/幂等/代际/清账）与触发点裁剪 ----
+
+def test_preload_pipeline_and_trimmed_trigger(monkeypatch):
+    """预载全链：模式未立不预载→全序列触发立模式→同 bank 预载幂等跳过→
+    跨 bank 预载发 BS 落账→触发裁剪成单条 PC→bump 清账回全序列。"""
+    logs, sent = [], []
+    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    monkeypatch.setattr(kbd_auto, "send_slot",
+                        lambda slot, cfg, msgs=None, keep=None:
+                        (sent.append(msgs) or None))
+    slot = {"msb": 87, "lsb": 0, "pc": 5}
+    slot2 = {"msb": 87, "lsb": 1, "pc": 6}
+    try:
+        sw.submit_preload(slot, "E4")        # 模式未立：静默跳过
+        time.sleep(0.15)
+        assert sent == [] and not any("预载" in m for m in logs)
+        sw.submit(slot, "E4")                # 全序列触发：立模式+bank
+        assert _wait(lambda: sw._mode == 0 and len(sent) >= 1)
+        assert len(sent[0]) == 4             # SysEx+CC0+CC32+PC
+        sent.clear()
+        sw.submit_preload(slot, "E4")        # 同 bank：幂等跳过
+        time.sleep(0.15)
+        assert sent == [] and not any("就位" in m for m in logs)
+        sw.submit_preload(slot2, "F4")       # 跨 bank：发 BS 落账
+        assert _wait(lambda: sw._bank == (87, 1, 0))
+        assert sent == [[("short", 0xB0 | 87 << 16, kbd_auto.MSG_GAP),
+                         ("short", 0xB0 | 32 << 8 | 1 << 16,
+                          kbd_auto.MSG_GAP)]]
+        assert any("就位" in m for m in logs)
+        sent.clear()
+        sw.submit(slot2, "F4")               # 触发点裁剪：单条 PC
+        assert _wait(lambda: len(sent) >= 1)
+        assert sent == [[("short", 0xC0 | 6 << 8, 0)]]
+        sw.bump()                            # 清账：下一触发回全序列
+        time.sleep(0.05)
+        sw.submit(slot, "E4")
+        assert _wait(lambda: len(sent) >= 2 and len(sent[1]) == 4)
+        # 全序列本身就是清账证据；此处顺验触发后重新立账
+        assert _wait(lambda: sw._mode == 0 and sw._bank == (87, 0, 0))
+    finally:
+        sw.stop()
+
+
+def test_preload_failure_and_stale_generation(monkeypatch):
+    """预载失败清账（琴上实况未知，下一触发全序列）+ 旧代际预载静默作废。"""
+    logs, ret = [], {"err": None}
+    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    monkeypatch.setattr(kbd_auto, "send_slot", lambda *a, **kw: ret["err"])
+    try:
+        sw._mode = 0                         # 直立模式（省一轮全序列）
+        sw.submit_preload({"msb": 87, "lsb": 0, "pc": 5}, "E4")
+        assert _wait(lambda: sw._bank == (87, 0, 0))
+        ret["err"] = "端口没了"
+        sw.submit_preload({"msb": 87, "lsb": 2, "pc": 9}, "F4")
+        assert _wait(lambda: sw._bank is None)
+        assert any("预载" in m and "失败" in m for m in logs)
+        # 旧代际（bump 前入队的预载）：静默丢弃，不发送不落账
+        sw._bank = (87, 9, 0)
+        sw._q.put(("preload", {"msb": 87, "lsb": 3, "pc": 1}, "旧代际",
+                   sw.epoch - 1))
+        time.sleep(0.2)
+        assert sw._bank == (87, 9, 0)
+        assert not any("旧代际" in m for m in logs)
+    finally:
+        sw.stop()
+
+
+def test_preload_exception_not_fires_stale_on_done(monkeypatch):
+    """E-1 回归：上一单 msgs 带 on_done，随后预载发送路径抛异常——异常
+    兜底不得误触发上一轮的 on_done（is_msgs/on_done 跨迭代残留）。"""
+    logs, fired = [], []
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom")
+        return None
+
+    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    monkeypatch.setattr(kbd_auto, "send_slot", flaky)
+    try:
+        sw._mode = 0                        # 预立模式：过模式门才到发送路径
+        sw.submit_shift(2, on_done=lambda err: fired.append(err))
+        sw.submit_preload({"msb": 87, "lsb": 0, "pc": 5}, "E4")
+        assert _wait(lambda: calls["n"] >= 2)
+        time.sleep(0.15)
+        assert fired == [None]               # 只有第一单；预载异常不串台
+        assert any("预载异常" in m for m in logs)
+    finally:
+        sw.stop()
+
+
+def test_kb_preload_cc_end_to_end():
+    """CC18/19 入口：命中映射提交预载、未映射告警一次、非槽位值静默
+    （轨复位 0/区外音）、切歌中（ctrl.busy）静默忽略。"""
+    app = _app()
+    app._pre_warned = set()
+    app._kb_preload = (lambda inst, val:
+                       sg.App._kb_preload(app, inst, val))
+    sub = []
+    app.slots = {72: {"msb": 87, "lsb": 0, "pc": 5}}
+    app.switcher = types.SimpleNamespace(
+        submit_preload=lambda slot, why: sub.append((slot, why)))
+    _cc(app, 18, 72)                        # ctrl=None：非切歌中，放行
+    assert sub == [({"msb": 87, "lsb": 0, "pc": 5}, "C4")]
+    _cc(app, 18, 75)                        # 槽位音符但未映射：告警一次
+    assert len(sub) == 1 and len(app.q) == 1
+    _cc(app, 18, 75)
+    assert len(app.q) == 1                   # 同值不重复告警
+    for bad in (60, 0, 64, 127):             # 非槽位值：全静默
+        _cc(app, 18, bad)
+    assert len(app.q) == 1
+    app.ctrl = types.SimpleNamespace(busy=True)
+    _cc(app, 18, 72)                        # 切歌中：静默忽略
+    assert len(sub) == 1
+    # AX：CC19 走 ax 槽位表/ax 收发器
+    app.ctrl = None
+    app.ax_slots = {84: {"msb": 87, "lsb": 1, "pc": 3}}
+    app.ax_switcher = types.SimpleNamespace(
+        submit_preload=lambda slot, why: sub.append(("ax", slot, why)))
+    _cc(app, 19, 84)
+    assert sub[-1] == ("ax", {"msb": 87, "lsb": 1, "pc": 3},
+                       kbd_auto.note_name(84))

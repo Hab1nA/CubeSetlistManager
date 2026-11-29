@@ -53,6 +53,10 @@ DEFAULT_WEB_REMOTE = {
     "appPort": 8767,           # APP 版页面端口（WebView 专用，浏览器不提供）
     "taskerPort": 8766,        # 翻谱接收端口：所有设备统一，APP 内可改需两端同步
     "midiIn": "",              # 翻谱信号 loopMIDI 端口名（设置页下拉选择）
+    "turnSilenceMs": 50,       # 提前判发静默尾窗（毫秒）：组合凑齐后此窗内
+                               #   无新音符即推（不等满 100ms 窗）；0=禁用
+                               #   提前判=完全旧行为。校准探针
+                               #   tools/probe_turn_gap.py
     "devices": [],             # {slot,name,ip,enabled,screen:{w,h}（仅诊断）}
     "authToken": "",           # 可选配对令牌：非空时非回环请求必须携带
     "hosts": [],               # 额外可信 Host（默认只认 IP 字面量/localhost）
@@ -98,6 +102,29 @@ def combo_evaluate(notes):
     if not devs:
         raise ValueError("命令音符没有配对设备音符 C4–A4")
     return cmd.pop(), devs
+
+
+def combo_ready(notes):
+    """窗口内已凑齐合法组合（恰一命令音符+≥1设备音符）→可提前判发。
+    是 combo_evaluate 合法判定的充要特征：凑齐后到达的音符只可能追加
+    设备或翻非法，不可能让它更合法——fire 时 evaluate 必不再抛。"""
+    s = notes if isinstance(notes, (set, frozenset)) else set(notes)
+    return len(s & {CMD_PREV, CMD_NEXT}) == 1 and bool(s & set(DEV_NOTES))
+
+
+def parse_silence_ms(v, default=50):
+    """turnSilenceMs 容错解析（手改配置/JSON 畸形值不炸启动）：非数/
+    bool/None/非有限回落默认；钳 0-1000（≥100 被 COMBO_WINDOW 0.1s 封顶
+    自然失效，等价禁用提前判）。"""
+    if isinstance(v, bool) or v is None:
+        return default
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return default
+    if n != n or n in (float("inf"), float("-inf")):
+        return default
+    return int(min(1000.0, max(0.0, n)))
 
 
 def valid_push_ip(ip):
@@ -241,13 +268,18 @@ def push_async(dev, dir_, tasker_port, report, test=False):
 
 class ScoreTurnHub:
     """沿用 note_handler 的稳定性模式：winmm 回调线程只入队，daemon worker
-    按 COMBO_WINDOW 收集音符判组合（设计第五节），推送每设备独立线程。"""
+    按窗口收集音符判组合（设计第五节），推送每设备独立线程。凑齐即判：
+    合法组合（恰一命令+≥1设备）到手且静默 silence 秒无新音符即提前推，
+    不等满 COMBO_WINDOW（固定 100ms 窗保留为封顶兜底——慢链路多设备仍
+    被兜住；探针 tools/probe_turn_gap.py 校准本链路的静默值）。silence=0
+    禁用提前判=完全旧的固定窗行为。"""
 
-    def __init__(self, registry, tasker_port, report, clock=None):
+    def __init__(self, registry, tasker_port, report, clock=None, silence=0.05):
         self.registry = registry
         self._tasker_port = tasker_port        # 函数：取当前翻谱接收端口
         self._report = report
         self._clock = clock or time.monotonic
+        self._silence = max(0.0, float(silence or 0.0))
         self.q = queue.Queue()
         self._alive = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -268,19 +300,27 @@ class ScoreTurnHub:
                 if first[1] is None:
                     break
                 batch = {first[1]}
+                last_at = first[0]
                 deadline = first[0] + COMBO_WINDOW
                 while True:                    # 固定窗口收满即判；窗口外=新组合
-                    remain = deadline - self._clock()
-                    if remain <= 0:
+                    wait = deadline - self._clock()
+                    if self._silence > 0 and combo_ready(batch):
+                        # 静默仅对已合法的组合计窗：非法凑不齐的照旧等满
+                        # 100ms 再报（乱序链路上单音符/双命令不提前判）
+                        wait = min(wait, last_at + self._silence
+                                   - self._clock())
+                    if wait <= 0:
                         break
                     try:
-                        _t, n = self.q.get(timeout=remain)
+                        _t, n = self.q.get(timeout=wait)
                     except queue.Empty:
-                        break
+                        break   # 无条件出窗：冻结时钟（离线测试）也凭真实
+                                # 等待时长推进，不吊死
                     if n is None:
                         self._alive = False
                         break
                     batch.add(n)
+                    last_at = _t
                 if not self._alive:
                     break
                 self._fire(batch)
@@ -2460,7 +2500,8 @@ _ATTR = {"enabled": "enabled", "serverPort": "server_port",
          "appPort": "app_port",
          "taskerPort": "tasker_port", "midiIn": "midi_hint",
          "mode": "mode", "ip": "lan_ip",
-         "authToken": "auth_token", "hosts": "allowed_hosts"}
+         "authToken": "auth_token", "hosts": "allowed_hosts",
+         "turnSilenceMs": "turn_silence_ms"}
 
 
 class WebRemote:
@@ -2480,6 +2521,7 @@ class WebRemote:
         self.midi_hint = str(cfg.get("midiIn") or "")
         self.auth_token = str(cfg.get("authToken") or "")
         self.allowed_hosts = tuple(cfg.get("hosts") or ())
+        self.turn_silence_ms = parse_silence_ms(cfg.get("turnSilenceMs"))
         self.registry = DeviceRegistry(cfg.get("devices") or [], app.q.put)
         self.registry.on_change = self._persist
         self.server = None
@@ -2660,7 +2702,9 @@ class WebRemote:
             return
         if self.hub is None:
             self.hub = ScoreTurnHub(self.registry, lambda: self.tasker_port,
-                                    self._report)
+                                    self._report,
+                                    silence=parse_silence_ms(
+                                        self.turn_silence_ms) / 1000.0)
         try:
             self.midi_port = kbd_auto.RawMidiIn(self.midi_hint, self._on_midi)
         except kbd_auto.PortNotFound as e:
@@ -2688,7 +2732,9 @@ class WebRemote:
                 if self.hub is None:
                     self.hub = ScoreTurnHub(
                         self.registry, lambda: self.tasker_port,
-                        self._report)
+                        self._report,
+                        silence=parse_silence_ms(
+                            self.turn_silence_ms) / 1000.0)
                 self.midi_port = kbd_auto.RawMidiIn(self.midi_hint,
                                                     self._on_midi)
             except kbd_auto.PortNotFound:

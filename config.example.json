@@ -55,6 +55,7 @@
     "serverPort": 8765,
     "taskerPort": 8766,
     "midiIn": "",
+    "turnSilenceMs": 50,
     "devices": [],
     "appPort": 8767,
     "authToken": "",

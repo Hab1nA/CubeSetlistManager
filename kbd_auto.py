@@ -55,13 +55,20 @@ SHIFT_LIMIT = 24                            # JUNO Master Key Shift 硬件范围
 AX_SHIFT_LIMIT = 12                         # AX-09 弯音灵敏度真机钳在 12（设 24 无效）
 JUNO_SHIFT_CC = 16                          # 触发轨控制器直设移调：值 64=原调，每 +1 升 1 半音
 AX_SHIFT_CC = 17                            # AX-09 同款
+JUNO_PRELOAD_CC = 18                        # bank 预载控制器：值=槽位音符号，
+AX_PRELOAD_CC = 19                          #   提前把 BS 发给琴（PC 仍归触发音
+                                            #   符），触发点只发 PC。16/17 被移调
+                                            #   占用，18/19 为下一对空闲号
 SHIFT_CC_ZERO = 64
 PAGE_NAMES = ("JUNO DS-88", "AX-09 Lucina")     # 配置窗口的乐器分页
 _NOTE_CHR = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-MSG_GAP = 0.05                              # BS→PC 间隔
+MSG_GAP = 0.02                              # BS→PC 间隔（原 0.05 压缩：触发点
+                                            #   延迟敏感，真机连发压测校准）
+RPN_GAP = 0.05                              # AX RPN 移调链间隔（移调非延迟敏
+                                            #   感，保持旧值不动）
 _OLD_ANCHORS = {"slots": frozenset(range(60, 70)),
                 "ax": frozenset(range(72, 78))}
-SYSEX_GAP = 0.1                             # 模式 SysEx→BS 间隔
+SYSEX_GAP = 0.03                            # 模式 SysEx→BS 间隔（原 0.1）
 SLOT_FILE = "keyboard_automation.json"      # 存在工程（歌）文件夹里
 WHDR_DONE = 0x1
 ABSENT_MARK = " · 当前不可用"               # 设备下拉幽灵项：已选名字不在在线清单
@@ -137,11 +144,11 @@ def ax_shift_msgs(total, ch):
     s = max(-12, min(12, total))
     v = max(0, min(16383, round(8192 * (12 + s) / 12)))
     b = 0xB0 | (ch - 1)
-    return [("short", b | 101 << 8, MSG_GAP),                    # RPN 0,0 选参
-            ("short", b | 100 << 8, MSG_GAP),
-            ("short", b | 6 << 8 | 12 << 16, MSG_GAP),           # 灵敏度 12 半音
-            ("short", b | 101 << 8 | 0x7F << 16, MSG_GAP),       # RPN null 收尾
-            ("short", b | 100 << 8 | 0x7F << 16, MSG_GAP),
+    return [("short", b | 101 << 8, RPN_GAP),                   # RPN 0,0 选参
+            ("short", b | 100 << 8, RPN_GAP),
+            ("short", b | 6 << 8 | 12 << 16, RPN_GAP),          # 灵敏度 12 半音
+            ("short", b | 101 << 8 | 0x7F << 16, RPN_GAP),      # RPN null 收尾
+            ("short", b | 100 << 8 | 0x7F << 16, RPN_GAP),
             ("short", 0xE0 | (ch - 1) | (v & 0x7F) << 8
              | (v >> 7 & 0x7F) << 16, 0)]
 
@@ -174,6 +181,48 @@ def ax_switch_msgs(slot, cfg):
     msb, lsb, pc = slot.get("msb"), slot.get("lsb"), slot.get("pc")
     ch = cfg["ch"] - 1
     return _bs_pc_msgs(msb, lsb, pc, ch)
+
+
+def _bs_trimmed(msb, lsb, ch, bank_state, force=False):
+    """按记账裁剪 BS（CC0/CC32）组：与琴上已就位 bank 相同则跳过（触发点
+    延迟敏感）。force=跨模式必发——CC0/CC32 只作用于琴的当前发声模式，
+    切完模式后旧 bank 不延续。返回 (消息列表, 新记账值)；未发送时记账
+    沿用旧值；纯 PC 槽位（msb/lsb 全空）不动记账。"""
+    has_bs = msb is not None or lsb is not None
+    cur = (msb, lsb, ch)
+    if not has_bs or (cur == bank_state and not force):
+        return [], bank_state
+    out = []
+    if msb is not None:
+        out.append(("short", 0xB0 | ch | msb << 16, MSG_GAP))
+    if lsb is not None:
+        out.append(("short", 0xB0 | ch | 32 << 8 | lsb << 16, MSG_GAP))
+    return out, cur
+
+
+def switch_msgs_for(slot, cfg, bank_state, mode_state):
+    """带记账的切换序列：与琴上已就位的 bank/发声模式相同的部分跳过，
+    触发点只发必需消息（配合 CC18/19 预载后常态=单条 PC）。返回
+    (msgs, 新 bank 记账, 新 mode 记账)；bank_state/mode_state=None=未知
+    （清账后）→全序列。纯函数：记账由 ToneSwitcher 持有，代际防写回竞态。
+    原 switch_msgs/ax_switch_msgs 不动（录制回放/测试锚点）。"""
+    pc = slot.get("pc", 0)
+    if cfg.get("ax"):
+        ch = (cfg["ch"] - 1) & 0x0F
+        bs, bank = _bs_trimmed(slot.get("msb"), slot.get("lsb"), ch,
+                               bank_state)
+        return bs + [("short", 0xC0 | ch | pc << 8, 0)], bank, mode_state
+    msb, lsb = slot.get("msb"), slot.get("lsb")
+    ch = (cfg["perfCh"] - 1 if msb == 85 else cfg["patchCh"] - 1) & 0x0F
+    mode = mode_for_msb(msb)
+    need_mode = mode is not None and mode_state != mode
+    bs, bank = _bs_trimmed(msb, lsb, ch, bank_state, force=need_mode)
+    out = []
+    if need_mode:
+        out.append(("long", mode_sysex(mode, cfg["deviceId"]), SYSEX_GAP))
+    out.extend(bs)
+    out.append(("short", 0xC0 | ch | pc << 8, 0))
+    return out, bank, (mode if mode is not None else mode_state)
 
 
 def slot_raw(slot):
@@ -569,25 +618,44 @@ def brief_err(err):
     return err.partition("；现有：")[0]
 
 
-def send_slot(slot, cfg, msgs=None):
+def _drop_keep(keep):
+    """弃常驻输出句柄（口消失/换口/BLE 分支/发送失败/线程退出）。
+    句柄用 is not None 判：winmm 句柄 0 合法，真值判会把它当空。"""
+    if keep is None:
+        return
+    h = keep.pop("h", None)
+    keep.pop("hit", None)
+    if h is not None:
+        mb.close_out(h)
+
+
+def send_slot(slot, cfg, msgs=None, keep=None):
     """按 cfg（JUNO 或 AX-09）向输出端口发整个切换序列（或预构造 msgs）；
     返回错误文案，None=成功。open/close 走 midi_bridge 输出专线（与输入
     同锁同队列）——Win11 进程级锁挂死时发送线程限时失败不再陪葬。
     后端分派：命中设备的设备号 str=BLE 端点（_send_slot_ble，走 midi_ble
-    输出），int=winmm 序号（原路径逐字节不动）。"""
+    输出），int=winmm 序号（原路径逐字节不动）。
+    keep=发送线程自持 dict 时 winmm 句柄跨次复用（省每次开口的专线调度
+    开销）；每次发送重枚举端口，热拔后设备号漂移即弃旧开新。"""
     devs = all_out_devices()
     hit = pick_hit(devs, cfg["outHint"], cfg.get("dev", 0))
     if hit is None:
+        _drop_keep(keep)       # 输出口整体消失：常驻句柄已死，弃之
         return "未找到含「%s」的 MIDI 输出端口；现有：%s" % (
             cfg["outHint"], "、".join(n for _, n in devs) or "无")
     if msgs is None:
         msgs = (ax_switch_msgs(slot, cfg) if cfg.get("ax")
                 else switch_msgs(slot, cfg))
     if isinstance(hit[0], str):
+        _drop_keep(keep)       # BLE 分支：winmm 常驻句柄让位
         return _send_slot_ble(hit[0], msgs)
-    h, err = mb.open_out(hit[0])
-    if h is None:
-        return err
+    h = keep.get("h") if keep is not None else None
+    if h is None or (keep is not None and keep.get("hit") != hit):
+        _drop_keep(keep)       # 首次发送/热拔后设备号漂移：弃旧开新
+        h, err = mb.open_out(hit[0])
+        if h is None:
+            return err
+    ok = False
     try:
         for kind, payload, gap in msgs:
             if kind == "long":
@@ -599,8 +667,14 @@ def send_slot(slot, cfg, msgs=None):
                     return "短消息发送失败，code %d" % r
             if gap:
                 time.sleep(gap)
+        ok = True
     finally:
-        mb.close_out(h)
+        if keep is None:
+            mb.close_out(h)
+        elif not ok:
+            _drop_keep(keep)   # 失败/异常：常驻句柄可能已死，弃之
+    if ok and keep is not None:
+        keep["h"], keep["hit"] = h, hit
     return None
 
 
@@ -637,25 +711,51 @@ class ToneSwitcher:
         self.epoch = 0             # 代际：换歌/换点装载新槽位时 bump，队列里
                                    # 旧代际槽位请求作废（防切歌后旧歌音色迟到）
         self._stopping = False
+        self._bank = None          # 琴上已就位 bank 记账 (msb,lsb,ch)；None=未知
+        self._mode = None          # 琴上已就位发声模式；None=未知（清账后）
+        self._state_lock = threading.Lock()
+        self._state_ver = 0        # 记账代际：bump/reset 作废在途发送的写回
+        self._keep = {}            # winmm 输出口常驻句柄（口消失/失败/换口即弃）
         self._q = queue.Queue()
         threading.Thread(target=self._loop, daemon=True).start()
 
     def bump(self):
         """槽位换装完成时调用：作废队列中旧代际的槽位请求（移调/全停静音
-        等 msgs 项为全局意图不代际，照发）。"""
+        等 msgs 项为全局意图不代际，照发）。琴上 bank/模式记账一并作废
+        ——换装间隔里现场可能被外部改动过（面板手切/断电），下一触发按
+        未知状态发全序列，宁可慢一次不错音。"""
         self.epoch += 1
+        self._forget_state()
+
+    def reset(self):
+        """琴上 bank/模式记账作废（全停/录制收尾调）：面板手切/断电后的
+        失步自愈入口。只作废记账不动队列——在途全局意图照常发送。"""
+        self._forget_state()
+
+    def _forget_state(self):
+        with self._state_lock:
+            self._bank = self._mode = None
+            self._state_ver += 1
 
     def stop(self):
         """重建收发器前调用：唤醒并结束旧发送线程（无 stop 时旧线程携 cfg
-        活引用驻留，重建窗口可与新线程并发发送）。"""
+        活引用驻留，重建窗口可与新线程并发发送）。同步抬 epoch：队列里
+        还没轮到的旧槽位/预载直接跳过，早点让出独占的输出驱动口。"""
         if self._stopping:
             return
         self._stopping = True
+        self.epoch += 1
         self._q.put(None)          # 哨兵
 
     def submit(self, slot, why=""):
         if slot:
             self._q.put((slot, why, self.epoch))
+
+    def submit_preload(self, slot, why=""):
+        """CC18/19 bank 预载：把槽位的 BS 提前发给琴，触发音符到达时只发
+        PC。代际门同槽位（bump 后旧预载作废——BS 不发声，作废仅省发）。"""
+        if slot and not self._stopping:
+            self._q.put(("preload", slot, why, self.epoch))
 
     def submit_msgs(self, msgs, why="", quiet=False, on_done=None):
         """预构造消息序列（全局移调/全停静音）：全局意图不代际，永不作废。
@@ -679,9 +779,26 @@ class ToneSwitcher:
         while True:
             got = self._q.get()
             if got is None:        # stop 哨兵
+                _drop_keep(self._keep)   # 常驻句柄随线程归还
                 return
             if not isinstance(got, tuple) or len(got) < 3:
                 continue           # 畸形队列项：解包在 try 外，不拦=发送线程即死
+            # 预载先分派：got[0]=="preload" 是字符串标签，槽位项是 dict、
+            # msgs 项是 list，天然不撞。此分支必须先于下方 got[:3] 通解——
+            # 通解会把第 3 元素 why 当 gen，预载被代际门整批静默丢弃
+            if got[0] == "preload":
+                if len(got) < 4:
+                    continue
+                try:
+                    self._send_preload(got[1], got[2], got[3])
+                except Exception as e:
+                    # 预载绝不许静默杀死发送线程（同主分支纪律）
+                    try:
+                        self._log("音色预载异常，已恢复：%s: %s"
+                                  % (type(e).__name__, e))
+                    except Exception:
+                        pass
+                continue
             item, why, gen = got[:3]
             quiet = len(got) > 3 and got[3]
             on_done = got[4] if len(got) > 4 else None
@@ -700,7 +817,19 @@ class ToneSwitcher:
                         on_done(err)
                     continue
                 slot = item
-                err = send_slot(slot, self.cfg)
+                # 裁剪必须以发送前的记账快照判定；发送耗时数秒（BLE/超时），
+                # 期间 bump/reset 清账后写回会被 _state_ver 拦下（重置丢失
+                # 曾是实锤竞态），宁可下次重发全序列
+                with self._state_lock:
+                    bank, mode, ver = self._bank, self._mode, self._state_ver
+                msgs, nb, nm = switch_msgs_for(slot, self.cfg, bank, mode)
+                err = send_slot(slot, self.cfg, msgs=msgs, keep=self._keep)
+                if err:
+                    self._forget_state()   # 部分发送后失败：琴上实况未知，清账
+                else:
+                    with self._state_lock:
+                        if ver == self._state_ver:
+                            self._bank, self._mode = nb, nm
                 self._log("音色切换%s → %s%s" % (
                     "：%s" % why if why else "", describe_slot(slot),
                     "失败：%s" % err if err else ""))
@@ -709,6 +838,7 @@ class ToneSwitcher:
             except Exception as e:
                 # 发送线程绝不允许静默死亡：死一次=音色切换/移调全场
                 # 失效且零日志（load_slots 类型洞曾可经 describe_slot 炸死）
+                self._forget_state()
                 try:
                     self._log("音色发送异常，已恢复：%s: %s"
                               % (type(e).__name__, e))
@@ -727,7 +857,56 @@ class ToneSwitcher:
                         on_done("内部异常：%s" % e)
                     except Exception:
                         pass
-            time.sleep(0.05)
+
+    def _send_preload(self, slot, why, gen):
+        """CC18/19 预载（发送线程）：只发 BS，PC 归触发音符。同 bank 幂等
+        跳过。模式未立/不匹配时整体跳过——BS 只作用于琴的当前发声模式，
+        发进错模式的 bank 既无效又会污染记账、误导触发跳过必需的重发；
+        首个触发音符立模式后，同段后续预载自然生效。预载不写 on_result：
+        真实切换还没发生，卡片不得先跳。"""
+        if gen != self.epoch:
+            return
+        msb, lsb = slot.get("msb"), slot.get("lsb")
+        if msb is None and lsb is None:
+            return                       # 纯 PC 槽位：无可预载
+        if not self.cfg.get("ax"):
+            m = mode_for_msb(msb)
+            if m is not None:
+                with self._state_lock:
+                    mode = self._mode
+                if mode != m:
+                    return               # 模式未知/不同：不预载（见 docstring）
+        ch = self._slot_ch(slot)
+        with self._state_lock:
+            if (msb, lsb, ch) == self._bank:
+                return                   # 已就位：幂等跳过
+        msgs = []
+        if msb is not None:
+            msgs.append(("short", 0xB0 | ch | msb << 16, MSG_GAP))
+        if lsb is not None:
+            msgs.append(("short", 0xB0 | ch | 32 << 8 | lsb << 16, MSG_GAP))
+        err = None
+        try:
+            err = send_slot(None, self.cfg, msgs=msgs, keep=self._keep)
+        except Exception:
+            raise                        # 交由 _loop 预载分支兜底记日志
+        if err:
+            self._forget_state()         # 发送失败：琴上实况未知，清账保守
+            self._log("音色预载%s 失败：%s" % (why, err))
+        else:
+            with self._state_lock:
+                if gen == self.epoch:    # 期间 bump（换歌）：记账交清账点
+                    self._bank = (msb, lsb, ch)
+            self._log("音色预载%s 就位，触发只发 PC" % why)
+
+    def _slot_ch(self, slot):
+        """槽位 BS/PC 通道（与 switch_msgs_for 同路由：Performance 组走
+        perfCh，其余 patchCh；AX 单通道）。"""
+        cfg = self.cfg
+        if cfg.get("ax"):
+            return (cfg["ch"] - 1) & 0x0F
+        msb = slot.get("msb")
+        return (cfg["perfCh"] - 1 if msb == 85 else cfg["patchCh"] - 1) & 0x0F
 
 
 class SlotCapture:
