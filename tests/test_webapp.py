@@ -36,7 +36,6 @@ class _FakeWebApp:
     """只备齐被测端点触及的属性。"""
 
     def __init__(self):
-        self.lite = False
         self.calls = queue.Queue()
         self.q = _Q()
         self.pl_keys = ["A/歌一", "pt:A/歌一#1", "pt:A/歌一#2", "B/歌二"]
@@ -251,7 +250,7 @@ def test_playlist_points_log_endpoints():
 
 
 def test_pickdir_endpoint():
-    """/pickdir：主线程对话框结果回传；kind=file 走文件选择；简化版拒绝。"""
+    """/pickdir：主线程对话框结果回传；kind=file 走文件选择。"""
     app = _FakeWebApp()
     srv = web_remote.WebServer(("127.0.0.1", 0), app, None,
                                lambda: 0, page="")
@@ -267,9 +266,6 @@ def test_pickdir_endpoint():
         del app._pickfile_web
         code, body = _req("POST", port, "/pickdir", {"kind": "file"})
         assert code == 403 and "文件" in body["error"]
-        app.lite = True
-        code, body = _req("POST", port, "/pickdir", {})
-        assert code == 403
     finally:
         srv.shutdown()
 
@@ -304,7 +300,7 @@ def test_pedal_learn_cancel_endpoint():
 def test_vjmap_endpoint(tmp_path):
     """/vjmap：音符↔视频对应表——固定规则 31 行（72-101 视频音 + 102 熄屏），
     视频库宽松匹配（精确 basename / 「编号+空格」前缀）；行带 loop 循环
-    标记（videoLoops 槽位口径）；简化版拒绝。"""
+    标记（videoLoops 槽位口径）。"""
     app = _FakeWebApp()
     vroot = tmp_path / "videos"
     vroot.mkdir()
@@ -355,16 +351,13 @@ def test_vjmap_endpoint(tmp_path):
         assert r102["file"] == "熄屏"
         assert r102["loop"] is False                  # 熄屏无循环语义
         assert r102["default"] is False               # 也无默认回落语义
-        app.lite = True
-        code, _b = _req("GET", port, "/vjmap")
-        assert code == 403
     finally:
         srv.shutdown()
 
 
 def test_vjloop_endpoint():
     """/vjloop：格子点击三态——合法载荷经 calls 投递到 App 方法；熄屏
-    音符/非法 mode/旧 on 载荷 400；简化版 403。"""
+    音符/非法 mode/旧 on 载荷 400。"""
     app = _FakeWebApp()
     got = []
     app._set_video_mode = lambda note, mode: got.append(
@@ -392,10 +385,6 @@ def test_vjloop_endpoint():
         assert code == 400                            # 旧 on 载荷已废
         code, _b = _req("POST", port, "/vjloop", {"note": 71, "mode": "off"})
         assert code == 400                            # 音域外
-        app.lite = True
-        code, _b = _req("POST", port, "/vjloop",
-                        {"note": 74, "mode": "loop"})
-        assert code == 403
     finally:
         srv.shutdown()
 
@@ -688,7 +677,7 @@ def test_vj_cancel_transaction_wiring():
 
 def test_checkpath_endpoint(tmp_path):
     """/checkpath：路径存在性探测（设置页即时校验）；仅 loopback、
-    简化版拒绝、缺 path 400。"""
+    缺 path 400。"""
     app = _FakeWebApp()
     srv = web_remote.WebServer(("127.0.0.1", 0), app, None,
                                lambda: 0, page="")
@@ -703,9 +692,6 @@ def test_checkpath_endpoint(tmp_path):
         assert d["exists"] is False and d["isdir"] is False
         code, _b = _req("POST", port, "/checkpath", {})
         assert code == 400
-        app.lite = True
-        code, _b = _req("POST", port, "/checkpath", {"path": "C:\\"})
-        assert code == 403
     finally:
         srv.shutdown()
 
@@ -1119,7 +1105,7 @@ def test_kbd_record_and_get_shape():
 
 
 def test_snapshot_vj_block():
-    """E1/E2：/state vj 状态块契约（完整版五键、lite 或无源时 None）。"""
+    """E1/E2：/state vj 状态块契约（五键、跟随源缺席时 off）。"""
     import web_remote
 
     def mk_app(**over):
@@ -1131,7 +1117,7 @@ def test_snapshot_vj_block():
             sync=types.SimpleNamespace(
                 is_following=lambda: True, video_state="playing",
                 current_video="开场.mp4"),
-            web=None, lite=False,
+            web=None,
             port=types.SimpleNamespace(name="VJ口"), vj_hint="VJ口",
             start_err="", pedal=None)
         base.update(over)
@@ -1141,13 +1127,11 @@ def test_snapshot_vj_block():
     assert snap["vj"] == {"follow": "playing", "video": "开场.mp4",
                           "portOn": True, "vjEnabled": True,
                           "obsErr": "boom"}
-    # 跟随源缺席 → off；lite → 不携带（旧平板语义不变）
+    # 跟随源缺席 → off
     snap2 = web_remote.build_snapshot(
         mk_app(sync=None, port=None, vj_hint=""), True, None)
     assert snap2["vj"]["follow"] == "off"
     assert snap2["vj"]["portOn"] is False and snap2["vj"]["vjEnabled"] is False
-    assert web_remote.build_snapshot(mk_app(lite=True), True, None)["vj"] \
-        is None
     # stopped 值域（首个时码脉冲即 following、视频未触发——现场常见态）
     snap3 = web_remote.build_snapshot(
         mk_app(sync=types.SimpleNamespace(
@@ -1807,39 +1791,6 @@ def test_settings_port_conflict_web(monkeypatch):
     assert disk["webRemote"]["midiIn"] == "X"
 
 
-def test_lite_get_endpoints_blocked():
-    """lite（Automator）宿主 GET 门：设置/踩钉/键盘遥控六端点集中 403
-    （宿主无对应 _xxx_web 方法，解引用即 500）；/state 不在门内照常出。"""
-    app = _FakeWebApp()
-    srv = web_remote.WebServer(("127.0.0.1", 0), app, None,
-                               lambda: 0, page="")
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever,
-                     kwargs={"poll_interval": 0.2}, daemon=True).start()
-    app.lite = True
-    try:
-        for path in ("/settings", "/pedal", "/pedal/devices",
-                     "/pedal/learn", "/kbd", "/kbd/record"):
-            code, body = _req("GET", port, path)
-            assert code == 403, (path, code, body)
-        code, _body = _req("GET", port, "/kbd?song=A%2F%E6%AD%8C%E4%B8%80")
-        assert code == 403
-        code, _body = _req("GET", port, "/state")
-        assert code == 200
-    finally:
-        srv.shutdown()
-        app.lite = False
-
-
-def test_tk_settings_port_guard_present():
-    """端口互异校验源码锚（test_stability 同款手法）：automator 的 Tk
-    保存路径必须在落盘前拒绝同值端口；setlist 旧 Tk 设置窗已删，web
-    路径功能级测试 test_settings_port_conflict_web 已覆盖。"""
-    mod = __import__("automator_gui")
-    src = pathlib.Path(mod.__file__).read_text(encoding="utf-8")
-    assert "网页端口与 APP 端口不能相同，未保存" in src, mod.__name__
-
-
 class _PlApp:
     """_pl_export/_import_web 单测宿主：只备方法触及的属性，filedialog
     monkeypatch 掉（不启 Tk）。"""
@@ -2032,7 +1983,7 @@ def test_load_playlist_daw_discard(tmp_path, monkeypatch):
 
 
 def test_plexport_plimport_endpoints():
-    """/plexport /plimport：主线程结果回传；简化版拒绝。"""
+    """/plexport /plimport：主线程结果回传。"""
     app = _FakeWebApp()
     app._pl_export_web = lambda: {"ok": True, "count": 2}
     app._pl_import_web = lambda: {"error": "歌单文件无效：X"}
@@ -2045,9 +1996,6 @@ def test_plexport_plimport_endpoints():
     try:
         assert _post(port, "/plexport", {}) == {"ok": True, "count": 2}
         assert "歌单文件无效" in _post(port, "/plimport", {})["error"]
-        app.lite = True
-        code, body = _req("POST", port, "/plexport", {})
-        assert code == 403
     finally:
         srv.shutdown()
 
@@ -2085,8 +2033,8 @@ def test_pl_import_poison_and_empty(tmp_path, monkeypatch):
     assert a.pl_keys == ["B/歌二"] and a.persists == 0
 
 
-def test_plimport_lite_rejected():
-    """/plimport 的 lite/宿主缺方法拒绝（与 /plexport 同门）。"""
+def test_plimport_missing_method_rejected():
+    """/plimport 宿主缺方法拒绝（与 /plexport 同门）。"""
     app = _FakeWebApp()
     app._pl_import_web = lambda: {"ok": True, "loaded": 0, "skipped": []}
     srv = web_remote.WebServer(("127.0.0.1", 0), app, None,
@@ -2097,10 +2045,6 @@ def test_plimport_lite_rejected():
     threading.Thread(target=_drain, args=(app,), daemon=True).start()
     try:
         assert _post(port, "/plimport", {})["ok"] is True
-        app.lite = True
-        code, body = _req("POST", port, "/plimport", {})
-        assert code == 403
-        app.lite = False
         del app._pl_import_web
         code, body = _req("POST", port, "/plimport", {})
         assert code == 403 and "导入" in body["error"]

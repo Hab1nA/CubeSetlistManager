@@ -46,21 +46,15 @@ def test_panic_obs_network_off_main_thread():
 # ---- 修复2：设置保存的 OBS 热应用出主线程 ----
 
 def test_settings_save_obs_off_main_thread():
-    """「保存并应用」的静音/投影热应用（2×5s+2×5s+持锁）挪后台线程，
-    双端同改；旧的主线程直调写法不得回归。连续保存的热应用有锁串行。"""
+    """「保存并应用」的静音/投影热应用（2×5s+2×5s+持锁）挪后台线程；旧的主线程直调写法不得回归。连续保存的热应用有锁串行。"""
     # setlist：设置保存已收口为 web 路径 _settings_apply_web（旧 Tk
     # SettingsWindow 已删），热应用经共享 _apply_obs_web 后台线程
     src = _slice(_src("setlist_gui.py"), "def _settings_apply_web",
                  "def _pedal_get_web")
     assert "threading.Thread(target=self._apply_obs_web" in src
-    # automator：保留本地 _save 闭包形态（热应用必须后台线程+锁串行）
-    src = _slice(_src("automator_gui.py"), "def _save(self)", "_MUTEX = None")
-    assert "threading.Thread(target=apply_obs" in src
-    assert "with app._obs_apply_lock" in src
-    for name in ("setlist_gui.py", "automator_gui.py"):
-        body = _src(name)
-        assert "not app.ctl.apply_mute()" not in body, name
-        assert "not app.ctl.apply_projector()" not in body, name
+    body = _src("setlist_gui.py")
+    assert "not app.ctl.apply_mute()" not in body
+    assert "not app.ctl.apply_projector()" not in body
     # 共享方法的锁串行与拉起判定在 App 类侧（setlist）
     src = _src("setlist_gui.py")
     assert "def _apply_obs_web" in src
@@ -69,22 +63,10 @@ def test_settings_save_obs_off_main_thread():
     assert "ensure_obs_running" in body   # 公开名（obs_ctrl 公开别名，11-13）
 
 
-# ---- 修复3：简化版独立 _drain_calls + 两端排水循环 BaseException 韧性 ----
-
-def test_automator_independent_drain():
-    """简化版补独立 50ms _drain_calls（原搭 400ms tick 且逐条无兜底）。
-    BaseException 必须就地吞掉：SystemExit 在 py3.14 实测会冲出 mainloop
-    终止进程（report_callback_exception 都不经过）。"""
-    src = _src("automator_gui.py")
-    assert "root.after(50, self._drain_calls)" in src
-    body = _slice(src, "def _run_call", "def _tick_body")
-    assert "except BaseException" in body
-    tick = _slice(src, "def _tick_body", "def _transport_state")
-    assert "self.calls.get_nowait()" not in tick   # tick 不再排水
-
+# ---- 修复3：排水循环 BaseException 韧性 ----
 
 def test_setlist_drain_catches_baseexception():
-    """同 automator：SystemExit 不在 Exception 之列，漏过去=进程闪退。"""
+    """SystemExit 不在 Exception 之列，漏过去=进程闪退。"""
     body = _slice(_src("setlist_gui.py"), "def _run_call", "def _tick(")
     assert "except BaseException" in body
 
@@ -227,14 +209,13 @@ def test_coalesce_respects_allowlist():
     assert stallguard.coalesce(batch, {"<lambda>"}) == [nxt, r]
 
 
-def test_watchdog_wired_both_guis():
-    for name in ("setlist_gui.py", "automator_gui.py"):
-        src = _src(name)
-        assert "StallWatchdog(" in src, name
-        assert 'self._hb = time.monotonic()' in src, name
-        assert '_hb_tag = getattr(fn, "__name__", "<lambda>")' in src, name
-        assert "StackSentinel(" in src, name
-        assert src.count("_stack_sent.feed()") == 2, name  # _drain_calls+_tick
+def test_watchdog_wired():
+    src = _src("setlist_gui.py")
+    assert "StallWatchdog(" in src
+    assert 'self._hb = time.monotonic()' in src
+    assert '_hb_tag = getattr(fn, "__name__", "<lambda>")' in src
+    assert "StackSentinel(" in src
+    assert src.count("_stack_sent.feed()") == 2  # _drain_calls+_tick
 
 
 # ---- 黑匣子升级：C 级栈哨兵（faulthandler 计时窗） ----
@@ -526,11 +507,7 @@ def test_rawmidiin_timeout_raises_portnotfound(monkeypatch):
 
 
 def test_winmm_io_thread_wiring():
-    """枚举降频 + kbd_auto 走专线（源码锚）。automator 仍在 Tk 主窗轮询
-    winmm（_enum_n 降频）；setlist 旧窗拆骨后 _tick_body 无 winmm 枚举。"""
-    src = _src("automator_gui.py")
-    assert "_enum_n" in src                    # 枚举降频 ~2s
-    assert 'mb.pick(mb.in_devices(), self.vj_hint)' in src   # 公开包装（11-13）
+    """kbd_auto 走专线（源码锚）：setlist _tick_body 无 winmm 枚举。"""
     src = _src("setlist_gui.py")
     tick = _slice(src, "def _tick_body", "def _transport_state")
     assert "mb._in_devices()" not in tick      # 轮询体不再枚举 winmm
@@ -544,14 +521,13 @@ def test_winmm_io_thread_wiring():
 # ---- 修复8：calls 队列治理接线（有界/合流/紧急通道） ----
 
 def test_queue_governance_wiring():
-    for name in ("setlist_gui.py", "automator_gui.py"):
-        src = _src(name)
-        assert "stallguard.BoundedCallQueue(200)" in src, name
-        assert "self.calls_urgent = collections.deque()" in src, name
-        assert "def urgent(self, fn)" in src, name
-        assert ('stallguard.coalesce(batch, {"_persist_web_remote"})' in src
-                or 'stallguard.coalesce(\n                batch' in src), name
-        assert '"_persist_web_remote"}' in src, name
+    src = _src("setlist_gui.py")
+    assert "stallguard.BoundedCallQueue(200)" in src
+    assert "self.calls_urgent = collections.deque()" in src
+    assert "def urgent(self, fn)" in src
+    assert ('stallguard.coalesce(batch, {"_persist_web_remote"})' in src
+            or 'stallguard.coalesce(\n                batch' in src)
+    assert '"_persist_web_remote"}' in src
     src = _src("web_remote.py")
     assert "app.urgent(app._panic)" in src           # 全停走紧急通道
     assert "app.calls.put(app._panic)" not in src    # 旧同队写法不回归
@@ -667,8 +643,7 @@ def test_mainloop_daemon_wiring():
 
 
 def test_title_load_off_main_thread():
-    """_adopt/_redict/_apply_title 的工程文件 IO 挪后台（网络盘无界卡顿）+
-    代际守卫；kbd 窗热同步经 calls 回主线程。"""
+    """_adopt/_redict 的工程文件 IO 挪后台（网络盘无界卡顿）+代际守卫。"""
     src = _src("setlist_gui.py")
     assert "def _adopted_load" in src
     body = _slice(src, "def _adopt", "def _tick_banner")
@@ -676,42 +651,21 @@ def test_title_load_off_main_thread():
     assert "load_slots(path, point_id=pid)" in body
     redict = _slice(src, 'if op == "redict"', 'if op == "move"')
     assert "threading.Thread(target=run" in redict
-    src = _src("automator_gui.py")
-    assert "_title_gen" in src
-    assert "def _kbd_sync" in src
-    assert "self.calls.put(lambda: self._kbd_sync(song))" in src
 
 
 def test_settings_probe_off_marshalled_after():
-    """设置页探测不占主线程：setlist 走专职 _web_status_loop 后台线程
-    （旧 Tk SettingsWindow 的 calls 封送/Timer 复探模式已随窗体删除），
-    automator 保留 Tk 设置窗，锚 calls 队列封送+Timer 线程复探。"""
+    """设置页探测不占主线程：专职 _web_status_loop 后台线程。"""
     src = _src("setlist_gui.py")
     assert "def _web_status_loop" in src
     assert "def _web_status_probe" in src
     assert "threading.Thread(target=self._web_status_loop" in src
-    src = _src("automator_gui.py")
-    assert "self.app.calls.put(apply)" in src
-    assert "threading.Timer(1.2" in src
-    assert "self.after(1200" not in src        # 旧主线程复探不回归
-
-
-def test_marquee_step_guard():
-    """跑马灯单步异常不再断 after 链（TclError 退场、其余下个 set 重挂）。
-    跑马灯仅剩 automator 主窗在用（setlist 旧窗已拆）。"""
-    src = _src("automator_gui.py")
-    assert "def _step_body" in src
-    body = _slice(src, "def _step(self)", "def _step_body")
-    assert "except tk.TclError" in body
-    assert "except Exception" in body
 
 
 def test_tick_baseexception_aligned():
     """_tick 与排水循环同为 BaseException 防御（SystemExit 闪退风险对齐）。"""
-    for name in ("setlist_gui.py", "automator_gui.py"):
-        src = _src(name)
-        body = _slice(src, "def _tick(self)", "def _tick_body")
-        assert "except BaseException as e" in body, name
+    src = _src("setlist_gui.py")
+    body = _slice(src, "def _tick(self)", "def _tick_body")
+    assert "except BaseException as e" in body
 
 
 def test_pedal_hid_retry_gated():
@@ -839,18 +793,13 @@ def test_generation_guard_locked():
     assert "with self._load_lock:" in body
     sw = _slice(src, "def _switch", "def _switch_done")
     assert "with self._load_lock:" in sw
-    src = _src("automator_gui.py")
-    assert "self._title_lock = threading.Lock()" in src
-    body = _slice(src, "def _apply_title", "def _kbd_sync")
-    assert "with self._title_lock:" in body
 
 
 def test_exit_stops_watchdog():
     """退出确认后停黑匣子：root.destroy 后心跳冻结不算停摆（复审 L4）。"""
-    for name in ("setlist_gui.py", "automator_gui.py"):
-        src = _slice(_src(name), "def _on_exit", "def _exit_worker")
-        assert "self._stall_wd.stop()" in src, name
-        assert "self._stack_sent.stop()" in src, name
+    src = _slice(_src("setlist_gui.py"), "def _on_exit", "def _exit_worker")
+    assert "self._stall_wd.stop()" in src
+    assert "self._stack_sent.stop()" in src
 
 
 def test_loopmidi_lifecycle_independent_of_gates():
@@ -938,22 +887,6 @@ def test_pedal_window_page_mute():
 
 
 # ---- R3 复审清单（R3-1/R3-2/R3-4/R3-5）回归 ----
-
-def test_kbd_window_io_off_main_thread():
-    """键盘自动化窗口的映射装载/落盘出主线程（网络盘部署下的停摆残留，
-    复审 R3 全量 ISSUE-1）：set_song 后台装载+代际守卫、保存走后台。
-    窗体类已迁 automator_gui（setlist 侧入口删除），锚随迁。"""
-    src = _src("automator_gui.py")
-    body = _slice(src, "def set_song", "def _refresh(self, note)")
-    assert "threading.Thread(target=run" in body
-    assert "_song_gen" in body
-    assert "def _persist_async" in src
-    cap = _slice(src, "def _finish_capture", "def _trigger(self, note)")
-    assert "_persist_async(store, self.song" in cap
-    assert "save_slots(self.song[\"path\"]" not in cap   # 旧同步写不回归
-    clr = _slice(src, "def _clear(self", "    def _tick(self)")
-    assert "_persist_async" in clr
-
 
 def test_open_out_dead_flag_recycle(monkeypatch):
     """open_out 超时弃单同款即开即回收（复审 R3 全量 ISSUE-2，M1 的

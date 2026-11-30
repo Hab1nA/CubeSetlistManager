@@ -1510,26 +1510,20 @@ def test_pedal_pause_toggle():
 def test_clock_port():
     """时码端口独立配置：预置配置必须直填时码端口（空/缺键=时码监听停用，
     走带三态/已播/自动推进全不可用——不许手滑清空静默下线）。另以源码
-    锚断言双端接线（持久化/热切换/设置页行/基线复位/解码器居中分髮）不回归。"""
-    src_set = open(pathlib.Path(__file__).resolve().parents[1]
-                   / "setlist_gui.py", encoding="utf-8").read()
-    src_auto = open(pathlib.Path(__file__).resolve().parents[1]
-                    / "automator_gui.py", encoding="utf-8").read()
-    for src in (src_set, src_auto):
-        # hint 读取 + 持久化 + 热切换
-        assert 'cfg.get("clockPortHint")' in src
-        assert "self.clock_port = mb.MidiIn(" in src
-        assert "self.sync.reset()" in src            # 换口走带基线复位
-        # MTC 接线：解码器分髮（QF 活跃/位置/全帧三路），不直连 on_clock
-        assert "mtc.Decoder(on_qf=self.sync.on_clock" in src
-        assert "on_mtc=self.mtc.feed, on_f8=self.mtc.note_f8" in src
-        assert "on_sysex=self.mtc.full_frame" in src
-        assert "on_clock=lambda" not in src          # 旧脉冲直连已根除
-    # 持久化/设置页行：setlist 旧 Tk 设置窗已删，web 路径逐键落 flags；
-    # automator 保留 Tk 设置窗（字典字面量 + menu_row）
-    assert 'flags["clockPortHint"] = ck' in src_set
-    assert '"clockPortHint": ck' in src_auto
-    assert 'menu_row("时码端口名称"' in src_auto
+    锚断言接线（持久化/热切换/基线复位/解码器居中分髮）不回归。"""
+    src = open(pathlib.Path(__file__).resolve().parents[1]
+               / "setlist_gui.py", encoding="utf-8").read()
+    # hint 读取 + 持久化 + 热切换
+    assert 'cfg.get("clockPortHint")' in src
+    assert "self.clock_port = mb.MidiIn(" in src
+    assert "self.sync.reset()" in src            # 换口走带基线复位
+    # MTC 接线：解码器分髮（QF 活跃/位置/全帧三路），不直连 on_clock
+    assert "mtc.Decoder(on_qf=self.sync.on_clock" in src
+    assert "on_mtc=self.mtc.feed, on_f8=self.mtc.note_f8" in src
+    assert "on_sysex=self.mtc.full_frame" in src
+    assert "on_clock=lambda" not in src          # 旧脉冲直连已根除
+    # 持久化：web 路径逐键落 flags
+    assert 'flags["clockPortHint"] = ck' in src
     for f in ("config.example.json",):
         cfg = json.load(open(pathlib.Path(__file__).resolve().parents[1] / f,
                              encoding="utf-8"))
@@ -1592,50 +1586,6 @@ def test_daw_settings_compat():
                         "studioone")
     assert "Cubase" not in s["dawExe"] and s["projectsRoot"] != "CubaseLib"
     assert sg.scan_library.__doc__  # 冒烟：库扫描签名可用
-
-
-def test_automator_lite():
-    # Cube Automator（简化版）：模块可导入、web lite 双页面、无控制器快照容错
-    import automator_gui as ag
-    assert ag.daw_settings.__doc__ and ag.scan_library.__doc__
-    import web_remote as wr
-    # APP 端 lite 页=完整版骨架+注入：设置面板（m-dev）强制常显为主页
-    assert "#m-dev{display:flex!important" in wr.PAGE_LITE_APP
-    # 手机屏内容超高：面板顶部锚定+覆盖层滚动（底部锚定会顶出标题无处滚）
-    assert "align-items:flex-start" in wr.LITE_CSS
-    assert "overflow-y:auto" in wr.LITE_CSS
-    assert 'id="m-dev"' in wr.PAGE_LITE_APP and 'id="apps-list"' in \
-        wr.PAGE_LITE_APP
-    # 回归锚：lite 页无 b-dev 按钮，DEV_JS 的接线必须判空——否则整个
-    # script 块抛 TypeError（地址框/版本号/认领块/保存全死，真机踩过）
-    assert 'id="b-dev"' not in wr.PAGE_LITE_APP
-    assert 'if(_bd)_bd.addEventListener' in wr.PAGE_LITE_APP
-    assert "openDev()" in wr.LITE_JS            # 主页初始化走 openDev
-    # 无障碍状态+跳转按钮：顶栏被全屏面板盖住，并入「设置」标题行靠右（唯一）
-    assert wr.PAGE_LITE_APP.count('id="acc-ind"') == 1
-    assert wr.PAGE_LITE_APP.count('id="b-acc"') == 1
-    assert '<h2 style="display:flex;align-items:center">设置' \
-        '<span class="ind" id="acc-ind"' in wr.PAGE_LITE_APP
-    assert wr.PAGE_LITE_APP.find('id="m-dev"') \
-        < wr.PAGE_LITE_APP.find('id="acc-ind"')  # 位于面板 HTML 内
-    # 网页端 lite 页=极简提示页（一行标题+下载 APP，不带控制页公共 JS）
-    assert "电脑端正在运行 Cube Automator" in wr.PAGE_LITE_BROWSER
-    assert "下载 Cube Remote APP" in wr.PAGE_LITE_BROWSER
-    assert "/app.apk" in wr.PAGE_LITE_BROWSER
-    assert "render()" not in wr.PAGE_LITE_BROWSER
-
-    class _FakeApp:                 # lite：无切歌控制器（ctrl=None）
-        lite = True
-        watch = None
-        ctrl = None
-        pl_keys = []
-        by_key = {}
-        durations = {}
-        cur = None
-        web = None
-    snap = wr.build_snapshot(_FakeApp(), False)
-    assert snap["ready"] is True and snap["tstate"] == "stopped" \
-        and snap["songs"] == [] and snap["busy"] is False
 
 
 def test_kbd_auto():
@@ -4116,3 +4066,12 @@ def test_fallback_gen_guard_window_a():
     s.poll()
     assert ctl.sets == []             # 快照早于熄屏 → 守卫作废
     assert s.video_state == "stopped" and s._fallback_active is False
+
+
+def test_invalidate_forces_ble_rescan():
+    """invalidate 只清时间戳不动清单：后台线程 ≤0.5s 内即触发重扫
+    （原 test_kbd_refresh 的通用件，automator 移除时迁此）。"""
+    midi_ble._cache_at["in"] = midi_ble._cache_at["out"] = 999.0
+    midi_ble.invalidate()
+    assert midi_ble._cache_at["in"] == 0.0
+    assert midi_ble._cache_at["out"] == 0.0

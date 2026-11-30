@@ -58,6 +58,16 @@
   （S1 提示同步页设置，不再误写 MMC Slave）；⑥设置页媒体源改名删旧
   源对后画面归黑，状态面同步收敛 stopped（原滞留 playing）。
 
+### 移除
+
+- Cube Automator 产品线彻底移除（v0.16.0 停发后源码保留至今）：
+  automator_gui.py 入口、web_remote 的 lite 双页面与全部门禁分流、
+  ui_text/dpi 的 automator 专属件（Start/Stop 按钮图族、跑马灯族、
+  悬停帮助/窗口 setup 等 Tk 窗体函数）、assets 按钮图、专属渲染检查
+  工具与测试锚。主产品行为零变化：手机浏览器简化遥控页与 APP 页
+  不依赖 lite 标志，移动端/桌面端均不受影响；dpi 的 DPI 感知与
+  sv-ttk 主题层保留（webui 隐藏 Tk 根在用）。
+
 ## [0.18.0] - 2026-11-27
 
 ### 新增

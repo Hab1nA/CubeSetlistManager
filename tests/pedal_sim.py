@@ -37,7 +37,7 @@ WM_QUIT = 0x0012
 
 _MEDIA_BANNED = ("cubase", "studioone", "Cubase", "Studio One",
                  "spotify", "Spotify", "QQMusic", "Netease")
-_CSB_TITLES = ("Cube Setlist Manager", "Cube Automator", "踩钉控制")
+_CSB_TITLES = ("Cube Setlist Manager",)
 
 
 class _MOUSEINPUT(ctypes.Structure):

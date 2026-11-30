@@ -69,8 +69,8 @@
 > （AppId 沿用）；旧 Studio One 版卸载后装合一版，再到设置页把底座切到
 > Studio One 重启即可。
 >
-> **Cube Automator Studio One**（简化版）自 v0.16.0 起停止发行；其场景已由
-> 合一版切 Studio One 底座覆盖，源码入口保留（见[开发指南](docs/开发指南.md)）。
+> **Cube Automator**（简化版）自 v0.16.0 起停止发行，0.18.1 起源码彻底
+> 移除；其场景由合一版切 Studio One 底座覆盖。
 
 ## 环境要求
 

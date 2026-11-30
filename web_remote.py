@@ -570,7 +570,7 @@ def build_snapshot(app, has_project, proj_name=None):
     resolve = getattr(app, "_resolve_entry", None)
     for key in app.pl_keys:
         # 定位点条目与裸条目同一出口（显示名「工程 · 点名」+段长）；无解析
-        # 能力的简化版或库缺项回落旧路径
+        # 能力或库缺项时回落旧路径
         e = resolve(key) if resolve is not None else None
         if e is not None:
             dur = (_fmt_dur(e["point"]["end"] - e["point"]["start"])
@@ -589,9 +589,7 @@ def build_snapshot(app, has_project, proj_name=None):
     obs_ctl = getattr(app, "ctl", None)
     web = getattr(app, "web", None)
     web_srv = getattr(web, "server", None)
-    lite = bool(getattr(app, "lite", False))
-    # 简化版（Cube Automator，app.lite=True）无切歌控制器：三态直接看时码
-    if w is None or (ctrl is None and not lite):
+    if w is None or ctrl is None:
         tstate = "stopped"
     elif w.is_transport_live():
         tstate = "playing"
@@ -641,8 +639,7 @@ def build_snapshot(app, has_project, proj_name=None):
     vj_state = None
     sync_vj = getattr(app, "sync", None)
     start_err = getattr(app, "start_err", "")
-    if not lite and (sync_vj is not None or obs_ctl is not None
-                     or start_err):
+    if sync_vj is not None or obs_ctl is not None or start_err:
         # VJ 链构造失败（ctl/sync 双 None）也要带出 start_err——否则
         # 失败原因在新 UI 永远不可见
         if sync_vj is None or not sync_vj.is_following():
@@ -659,7 +656,7 @@ def build_snapshot(app, has_project, proj_name=None):
                        if obs_ctl is not None else "") or start_err,
         }
     return {
-        "ready": ctrl is not None or lite,
+        "ready": ctrl is not None,
         "busy": bool(ctrl is not None and ctrl.busy),
         "open": bool(has_project),
         # DAW 进程在场（主线程 _tick_banner 3s 节流枚举后缓存到 app；
@@ -1278,9 +1275,7 @@ $("usage-grant").addEventListener("click",function(){
   if(window.CubeApp)CubeApp.openUsageAccess()});
 $("b-acc").addEventListener("click",function(){
   if(window.CubeApp)CubeApp.openAccSettings()});
-/* b-dev 仅完整版页面存在（lite 版面板常显、无「设置」入口按钮）；
-   不判空会在 lite 页抛 TypeError，杀死整个 script 块——
-   openDev/c-save/refresh 轮询全部失联 */
+/* b-dev 判空防御：DOM 缺件时不杀死整个 script 块 */
 var _bd=$("b-dev");if(_bd)_bd.addEventListener("click",openDev);
 /* 翻页方法：四选一分段按钮，选中态存 APP 本机（语义协议由 APP 组装动作） */
 function renderMethod(){
@@ -1473,78 +1468,6 @@ PAGE_APP = (PAGE_COMMON
             .replace("__DEV_PANEL__", DEV_PANEL_APP)
             .replace("__DEV_JS__", DEV_JS_APP))
 
-# ---- 简化版（Cube Automator，app.lite=True）双页面：无走带遥控。
-# 网页端=独立提示页+下载 APP；APP 端=完整版骨架注入 CSS/JS——隐藏歌单与
-# 走带区、设置浮层（m-dev）强制常显为全屏主页；顶栏被全屏面板覆盖，无障碍
-# 状态+跳转按钮随之移入面板标题行（顶栏占位清空防重复 ID）----
-
-LITE_CSS = """
-/* 简化版：无走带遥控——隐藏歌单/走带区，设置面板常显为全屏主页。
-   面板内容手机上超高：锚定顶部 + 覆盖层自身滚动（max-height:none 放开
-   高度后 sheet 底部锚定会把标题顶出屏外且无处滚） */
-body{padding-bottom:0}
-.hero,.list,#empty,footer.bar{display:none!important}
-#m-dev{display:flex!important;background:var(--bg);z-index:5;
-  align-items:flex-start;overflow-y:auto;overscroll-behavior:contain}
-#m-dev .sheet{max-height:none;min-height:100vh;border-radius:0}
-"""
-
-LITE_JS = """
-/* 简化版：设置面板=主页——openDev 填连接地址/APP版本/设备表（认领块）/
-   各项状态并显示面板（display 由 LITE_CSS 钉死）；b-dev 按钮已不存在 */
-try{openDev()}catch(e){}
-"""
-
-# 无障碍状态+入口按钮：完整版在顶栏，lite 全屏面板盖住顶栏→并入面板
-# 「设置」标题行（h2 转 flex，margin-left:auto 推到右侧）
-LITE_ACC_H2 = ('<h2 style="display:flex;align-items:center">设置'
-               '<span class="ind" id="acc-ind" '
-               'style="margin-left:auto">无障碍…</span>'
-               '<button class="ghost" id="b-acc" '
-               'style="margin-left:8px">无障碍</button></h2>')
-LITE_DEV_PANEL = DEV_PANEL_APP.replace("<h2>设置</h2>", LITE_ACC_H2, 1)
-
-PAGE_LITE_APP = (PAGE_COMMON
-                 .replace("__TSTATE_MAP__", _TSTATE_JS)
-                 .replace("__PAGE_TYPE__", "applite")
-                 .replace("__RIGHT_BTN__", "")
-                 .replace("__ACC_IND__", "")
-                 .replace("__DEV_PANEL__", LITE_DEV_PANEL)
-                 .replace("__DEV_JS__", DEV_JS_APP + LITE_JS)
-                 .replace("</style>", LITE_CSS + "</style>"))
-
-PAGE_LITE_BROWSER = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-<meta name="theme-color" content="#14161a">
-<title>Cube 遥控（简化版）</title>
-<link rel="icon" type="image/png" href="/favicon.ico">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<style>
-:root{--bg:#14161a;--panel:#1e2127;--panel2:#262a32;--line:#2e323b;
-  --fg:#e9ebef;--mut:#8b909a;--acc:#7fe896}
-*{margin:0;padding:0;box-sizing:border-box;
-  -webkit-tap-highlight-color:transparent}
-body{background:var(--bg);color:var(--fg);min-height:100vh;
-  font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei UI",sans-serif;
-  user-select:none;-webkit-user-select:none;display:flex;flex-direction:column;
-  align-items:center;justify-content:center;gap:18px;padding:32px 20px;
-  text-align:center}
-h1{font-size:20px}
-a.dl{display:inline-block;background:var(--acc);color:#10130f;
-  border-radius:12px;padding:14px 28px;font-size:15px;font-weight:700;
-  text-decoration:none}
-</style>
-</head>
-<body>
-<h1>电脑端正在运行 Cube Automator</h1>
-<a class="dl" href="/app.apk">下载 Cube Remote APP</a>
-</body>
-</html>
-"""
-
 # ---- HTTP 服务 ----
 
 class WebServer(ThreadingHTTPServer):
@@ -1653,11 +1576,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_app_asset(self, path):
         """webapp/ 静态文件（新前端壳）。白名单后缀、目录恒定——无穿越面；
-        文件缺失回 404 JSON（与既有 API 风格一致）。简化版端点面不全，
-        不托管完整前端（避免半坏界面）。"""
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无新前端"})
-            return
+        文件缺失回 404 JSON（与既有 API 风格一致）。"""
         rel = path[len("/app"):].lstrip("/") or "index.html"
         if rel not in ("index.html", "app.css", "app.js"):
             self._json(404, {"error": "未知资源"})
@@ -1689,17 +1608,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json(500, {"error": _err(e)})
 
-    # lite（Automator）宿主不实现设置/踩钉/键盘遥控的 _xxx_web 方法，
-    # 路由层直接解引用 result_fn 会 500——集中 403（POST 侧各端点门同款）
-    _LITE_GET_BLOCKED = frozenset((
-        "/settings", "/pedal", "/pedal/devices", "/pedal/learn",
-        "/kbd", "/kbd/record"))
-
     def _do_get(self, path):
-        if path in self._LITE_GET_BLOCKED and \
-                getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无设置/踩钉/键盘遥控"})
-            return
         if path == "/":
             self._cookie_from_query()
             self._send(200, "text/html; charset=utf-8",
@@ -1839,9 +1748,6 @@ class _Handler(BaseHTTPRequestHandler):
         102=熄屏）+ 视频库实际文件宽松匹配（精确 basename 或「编号+空格」
         前缀）。只读快照，无 App 状态，HTTP 线程直出。"""
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无 VJ 联动"})
-            return
         import re as _re
         ctl = getattr(app, "ctl", None)
         root = (ctl.cfg.get("videoRoot", "") if ctl is not None else "") or ""
@@ -1899,9 +1805,6 @@ class _Handler(BaseHTTPRequestHandler):
         语义，拒绝）、mode=off/loop/default；执行在 Tk 线程（含落盘与热
         应用）。"""
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无 VJ 联动"})
-            return
         note, mode = body.get("note"), body.get("mode")
         if not isinstance(note, int) or not 72 <= note <= 101 \
                 or mode not in ("off", "loop", "default"):
@@ -1914,9 +1817,6 @@ class _Handler(BaseHTTPRequestHandler):
         """键盘页移调卡点击：inst=juno|ax，delta=±1 半音/±12 八度步进，
         0=归零；执行在 Tk 线程。"""
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无键盘遥控"})
-            return
         inst, delta = body.get("inst"), body.get("delta")
         # bool 是 int 子类：True 会被当成 1 步进，显式拒
         if inst not in ("juno", "ax") or isinstance(delta, bool) \
@@ -1935,7 +1835,7 @@ class _Handler(BaseHTTPRequestHandler):
         app = self.server.app
         resolve = getattr(app, "_resolve_entry", None)
         if resolve is None:
-            self._json(403, {"error": "简化版无编排遥控"})
+            self._json(403, {"error": "无编排遥控"})
             return
         durations = getattr(app, "durations", {})
         dur_src = getattr(app, "dur_src", {})
@@ -1983,7 +1883,7 @@ class _Handler(BaseHTTPRequestHandler):
         app = self.server.app
         pts = getattr(app, "points", None)
         if pts is None:
-            self._json(403, {"error": "简化版无定位点"})
+            self._json(403, {"error": "无定位点"})
             return
         out = {}
         for _ in range(3):    # 迭代中 Tk 线程重建 dict → RuntimeError；重取（与 /log 同款）
@@ -2016,7 +1916,7 @@ class _Handler(BaseHTTPRequestHandler):
         app = self.server.app
         ring = getattr(app, "log_ring", None)
         if ring is None:
-            self._json(403, {"error": "简化版无日志"})
+            self._json(403, {"error": "无日志"})
             return
         lines = None
         for _ in range(3):    # 迭代中 Tk 线程 append → RuntimeError；重取
@@ -2062,9 +1962,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_plcmd(self, body, _ip):
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无编排遥控"})
-            return
         self._run_on_app(lambda: app._pl_cmd_web(
             str(body.get("op") or ""), str(body.get("key") or ""),
             body.get("payload") or {}))
@@ -2073,7 +1970,7 @@ class _Handler(BaseHTTPRequestHandler):
         """/plexport：歌单导出（Tk 主线程弹保存对话框，阻塞至用户操作，
         长超时窗）；仅限本机 loopback（与 /pickdir 同门）。"""
         app = self.server.app
-        if getattr(app, "lite", False) or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         fn = getattr(app, "_pl_export_web", None)
@@ -2085,7 +1982,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_plimport(self, body, ip):
         """/plimport：歌单导入（Tk 主线程弹选择框）；仅限本机 loopback。"""
         app = self.server.app
-        if getattr(app, "lite", False) or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         fn = getattr(app, "_pl_import_web", None)
@@ -2096,9 +1993,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_ptcmd(self, body, _ip):
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无定位点"})
-            return
         op = str(body.get("op") or "")
         key = str(body.get("key") or "")
         # add/toggle 的默认结束点要整工程解析（网络盘秒级）：在 HTTP 线程
@@ -2113,9 +2007,6 @@ class _Handler(BaseHTTPRequestHandler):
             op, key, body.get("payload") or {}, span=span))
 
     def _h_settings_set(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无设置"})
-            return
         self._run_on_app(lambda: self.server.app._settings_apply_web(body))
 
     def _daw_facts(self):
@@ -2154,7 +2045,7 @@ class _Handler(BaseHTTPRequestHandler):
         loopback（与 /checkpath、/exit 同门）。body.kind="file"
         走文件选择（如 Cubase 程序）。"""
         app = self.server.app
-        if getattr(app, "lite", False) or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         if str(body.get("kind") or "") == "file":
@@ -2170,15 +2061,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: None, result_fn=fn, timeout=180.0)
 
     def _h_pedal_set(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无踩钉"})
-            return
         self._run_on_app(lambda: self.server.app._pedal_apply_web(body))
 
     def _h_pedal_learn(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无踩钉"})
-            return
         if body.get("cancel"):   # 再点学习中的行/离页收口（前端取消通道）
             self._run_on_app(
                 lambda: self.server.app._pedal_learn_cancel_web())
@@ -2187,22 +2072,13 @@ class _Handler(BaseHTTPRequestHandler):
             str(body.get("action") or "")))
 
     def _h_pedal_mute(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无踩钉"})
-            return
         self._run_on_app(lambda: self.server.app._pedal_mute_web(
             bool(body.get("on"))))
 
     def _h_kbd_set(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无键盘自动化"})
-            return
         self._run_on_app(lambda: self.server.app._kbd_apply_web(body))
 
     def _h_kbd_test(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无键盘自动化"})
-            return
         note = body.get("note")
         if isinstance(note, bool) or not isinstance(note, int):
             self._json(400, {"error": "note 应为整数"})
@@ -2212,9 +2088,6 @@ class _Handler(BaseHTTPRequestHandler):
             song_key=body.get("songKey") or None))
 
     def _h_slot_set(self, body, _ip):
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无键盘自动化"})
-            return
         self._run_on_app(lambda: self.server.app._slots_save_web(
             str(body.get("inst") or "juno"), body.get("slots") or {},
             song_key=body.get("songKey") or None))
@@ -2222,8 +2095,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_checkpath(self, body, ip):
         """路径存在性探测（设置页即时校验）：仅限本机 loopback——目录
         存在性属主机信息，LAN 平板不得探测。"""
-        if getattr(self.server.app, "lite", False) \
-                or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         path = body.get("path")
@@ -2238,7 +2110,7 @@ class _Handler(BaseHTTPRequestHandler):
         """退出程序（侧栏退出钮）：仅限本机 loopback——LAN 平板不得遥控
         关闭电脑端。走 Tk 主线程 _on_exit（含退出确认弹窗与收尾链）。"""
         app = self.server.app
-        if getattr(app, "lite", False) or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         app.calls.put(app._on_exit)
@@ -2248,7 +2120,7 @@ class _Handler(BaseHTTPRequestHandler):
         """重启程序（设置页底座切换生效钮）：仅限本机 loopback，与 /exit
         同门。走 Tk 主线程 _restart：拉起 --wait-parent 继任实例+标准退出链。"""
         app = self.server.app
-        if getattr(app, "lite", False) or not ip.startswith("127."):
+        if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
         app.calls.put(app._restart)
@@ -2256,9 +2128,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_kbd_record(self, body, _ip):
         """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。"""
-        if getattr(self.server.app, "lite", False):
-            self._json(403, {"error": "简化版无键盘自动化"})
-            return
         self._run_on_app(lambda: self.server.app._kbd_record_web(
             str(body.get("inst") or "juno"), stop=bool(body.get("stop"))))
 
@@ -2267,12 +2136,8 @@ class _Handler(BaseHTTPRequestHandler):
         捕获 → HTTP → 注入本地踩钉桥。信任级别与 /cmd 相同（热点内网），
         但本端点注入的是「按键」而非页面命令，加私网来源门——PC 若误接
         场馆/酒店共用 WiFi，LAN 任意主机不得注入走带动作。开关默认关
-        （踩钉控制页勾选），关闭时回 403——转发端识别后停发。简化版无
-        踩钉控制页，一并拒绝。"""
+        （踩钉控制页勾选），关闭时回 403——转发端识别后停发。"""
         app = self.server.app
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无踩钉"})
-            return
         if not _is_private_ip(ip):
             self._json(403, {"error": "仅限私网来源"})
             return
@@ -2385,10 +2250,6 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_cmd(self, body, _ip):
         app = self.server.app
         action = body.get("action")
-        # 简化版（Cube Automator）：无走带遥控，控制类请求一律拒绝
-        if getattr(app, "lite", False):
-            self._json(403, {"error": "简化版无走带遥控"})
-            return
         # 全停永远可用（切换卡住时的安全阀），其余动作切换中禁用（设计第四节）
         if action == "panic":
             app.urgent(app._panic)   # 紧急通道：停摆积压恢复后全停插队
@@ -2656,9 +2517,7 @@ class WebRemote:
                      else "热点关闭失败：%s" % r.get("err"))
 
     def _start_server(self, ip):
-        page_web, page_app = ((PAGE_LITE_BROWSER, PAGE_LITE_APP)
-                              if getattr(self.app, "lite", False)
-                              else (PAGE_BROWSER, PAGE_APP))
+        page_web, page_app = PAGE_BROWSER, PAGE_APP
         try:
             self.server = _bind_web(self.app, self.registry,
                                     lambda: self.tasker_port, ip,

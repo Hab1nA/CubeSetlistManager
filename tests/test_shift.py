@@ -625,9 +625,8 @@ def _req(port, path, body):
 
 def test_shift_endpoint():
     """/shift：合法载荷经 calls 投递到 App 方法（真 _shift_step）；非法
-    inst/delta、bool、浮点、旧形状 400；简化版 403；方法回错误串=400。"""
+    inst/delta、bool、浮点、旧形状 400；方法回错误串=400。"""
     app = _app()
-    app.lite = False
     app.calls = queue.Queue()
     app._shift_step = lambda inst, delta: sg.App._shift_step(app, inst, delta)
     srv = web_remote.WebServer(("127.0.0.1", 0), app, None, lambda: 0, page="")
@@ -654,9 +653,6 @@ def test_shift_endpoint():
         app.ax_switcher = None
         code, body = _req(port, "/shift", {"inst": "ax", "delta": 1})
         assert code == 400 and body["error"] == sg.ui_text.SHIFT_NO_OUTPUT
-        app.lite = True
-        code, _b = _req(port, "/shift", {"inst": "juno", "delta": 1})
-        assert code == 403
     finally:
         srv.shutdown()
 

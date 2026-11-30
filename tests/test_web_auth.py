@@ -66,8 +66,6 @@ def test_check_request_matrix():
 
 
 class _App:
-    lite = False
-
     def __init__(self):
         self._web_snap = {"ok": 1}
         self.q = queue.Queue()

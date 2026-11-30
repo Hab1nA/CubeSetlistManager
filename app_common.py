@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""两窗（setlist_gui / automator_gui）共用无 UI 基础设施：DAW exe 探测与
+"""setlist_gui 无 UI 基础设施：DAW exe 探测与
 默认路径、工程库扫描、config IO 三件套（损坏隔离/原子写+fsync/滚动备份）、
 异常格式化。
 

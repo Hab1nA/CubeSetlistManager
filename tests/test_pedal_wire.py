@@ -72,7 +72,6 @@ class WireApp:
     用真实 setlist_gui.App.pedal_remote_inject（类属性挂载，未绑定方法）。"""
 
     def __init__(self, hid_binds, gestures=None, double_window=None):
-        self.lite = False
         self.pedal_remote_enabled = False
         self._pedal_seq = {}
         self._pedal_rate = {}

@@ -3615,8 +3615,7 @@ class App:
                 # 顺带熄掉 OBS 视频。绝不上主线程：stop_media=2 个 WebSocket
                 # 请求（各 5s 超时）且全程持 ctl._lock（与看门狗/音符线程
                 # 竞争），主线程直跑=全停按钮最坏卡 10s+（黑面+指令积压）
-                # 熄屏成功才 blackout 收敛（与 automator _blackout 同款条件
-                # 式）：失败保真旧态，置 stopped 反而让 poll 对在投画面失明。
+                # 熄屏成功才 blackout 收敛（条件式）：失败保真旧态，置 stopped 反而让 poll 对在投画面失明。
                 # stop_media 自带一次代际递增；若期间音符 worker 已完成一次
                 # 新触发（又递增了），说明有更新的用户意图——收敛会把在播
                 # 画面记成 stopped 而 OBS 实际在播（UI 与画面分叉）

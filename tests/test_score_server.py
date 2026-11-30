@@ -117,7 +117,7 @@ def test_cue_name_provider_overrides_registry(fake):
     assert s.on_note(50, lambda: None)              # 提供者给空
     path, _tok, _ = fake.got.get(timeout=2)
     assert "song=REG" in path
-    assert s.on_note(50)                             # 无提供者（lite 版）
+    assert s.on_note(50)                             # 无提供者
     path, _tok, _ = fake.got.get(timeout=2)
     assert "song=REG" in path
 
