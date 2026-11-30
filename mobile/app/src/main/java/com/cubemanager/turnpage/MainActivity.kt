@@ -41,7 +41,11 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var addrInput: EditText
     private lateinit var form: LinearLayout
+    private lateinit var column: LinearLayout
     private lateinit var root: FrameLayout
+    // 系统栏/刘海左右 inset（edge-to-edge，旋转时随回调更新）；formWidth 扣减
+    private var insetLeft = 0
+    private var insetRight = 0
     private var hadError = false
     private var loaded = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -196,11 +200,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        welcome = LinearLayout(this).apply {
+        // 欢迎列：标题/说明/状态/表单同宽同列。宽屏（平板横屏）整列居中，
+        // 若标题留在屏宽 padding 而表单居中，两者会水平错位
+        column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(32), 0, dp(32), 0)
-            setBackgroundColor(0xFF14161A.toInt())
             addView(TextView(this@MainActivity).apply {
                 text = "Cube Remote"
                 textSize = 34f
@@ -217,8 +220,17 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { bottomMargin = dp(12) })
-            addView(form, LinearLayout.LayoutParams(formWidth,
+            addView(form, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        welcome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(32), 0, dp(32), 0)
+            setBackgroundColor(0xFF14161A.toInt())
+            addView(column, LinearLayout.LayoutParams(
+                formWidth, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         root = FrameLayout(this).apply {
             // edge-to-edge：按系统栏+刘海实际尺寸让出边界（targetSdk 35 强制）
@@ -227,6 +239,8 @@ class MainActivity : Activity() {
                     android.view.WindowInsets.Type.systemBars()
                         or android.view.WindowInsets.Type.displayCutout())
                 v.setPadding(bar.left, bar.top, bar.right, bar.bottom)
+                insetLeft = bar.left
+                insetRight = bar.right
                 insets
             }
             addView(webView, FrameLayout.LayoutParams(
@@ -237,14 +251,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT))
         }
         setContentView(root)
-        // 首次布局后按 inset 后内容宽复算一次（构造期 root.width=0 走的
-        // 是屏宽回落值）
-        root.post {
-            (form.layoutParams as? LinearLayout.LayoutParams)?.let {
-                it.width = formWidth()
-                form.requestLayout()
-            }
-        }
+        // 首次布局后按 inset 后内容宽复算一次（构造期 inset 未到，先按屏宽）
+        root.post { updateColumnWidth() }
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
@@ -273,22 +281,30 @@ class MainActivity : Activity() {
     }
 
     /** 表单列宽：宽屏不整屏拉伸——min(可用内容宽-64dp 边距, 440dp)。
-     *  用 root 实测宽（已扣 edge-to-edge 系统栏/刘海 inset 的 padding），
-     *  构造期 root 未建/未布局时回落屏宽（真机闪退教训： lateinit 提前
-     *  访问；横屏刘海不遮输入框由 root.post 首布局后复算兜住）。 */
+     *  数据源用 displayMetrics 屏宽扣系统栏 inset，而不是布局后的
+     *  root.width：onConfigurationChanged 回调时布局还没跑，root.width
+     *  仍是旧方向的值，转回竖屏会算出超宽列（标题/输入框被两侧截断）。 */
     private fun formWidth(): Int {
-        val content = if (::root.isInitialized && root.width > 0) root.width
-        else resources.displayMetrics.widthPixels
+        val content = resources.displayMetrics.widthPixels - insetLeft - insetRight
         return minOf(content - dp(64), dp(440))
+    }
+
+    private fun updateColumnWidth() {
+        (column.layoutParams as? LinearLayout.LayoutParams)?.let {
+            val w = formWidth()
+            if (it.width != w) {
+                it.width = w
+                column.requestLayout()
+            }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        // manifest 拦截旋转不重建：欢迎页表单宽随当前屏宽重算（横竖屏切换）
-        (form.layoutParams as? LinearLayout.LayoutParams)?.let {
-            it.width = formWidth()
-            form.requestLayout()
-        }
+        // manifest 拦截旋转不重建：欢迎列宽随当前屏宽重算（横竖屏切换）。
+        // 立即算一次（displayMetrics 已切新方向），post 再兜一次 inset 迟到
+        updateColumnWidth()
+        root.post { updateColumnWidth() }
     }
 
     override fun onResume() {
@@ -328,14 +344,14 @@ class MainActivity : Activity() {
 
     /** 扫码连接：窄方形图标钮——深灰底 + 浅灰取景框图标（与绿主钮同行，
      *  视觉降一档不抢主操作；contentDescription 保无障碍可达）。
-     *  fitCenter 按内容区最小边缩放：行高 48dp 下垂直 padding 15dp →
-     *  画布 ~18dp，取景框有效图形≈12dp，与「连 接」16sp 字形同档
-     *  （真机反馈 24dp 全撑过大）。 */
+     *  fitCenter 按内容区最小边缩放：56x48dp 钮、padding 17/13 →
+     *  画布 22dp，取景框有效图形≈14.7dp（原 19/15 时 12dp，真机反馈偏小；
+     *  24dp 全撑 16dp 又过大，取中间档）。 */
     private fun scanButton(): android.widget.ImageView =
         android.widget.ImageView(this).apply {
             contentDescription = "扫码连接"
             setImageResource(R.drawable.ic_scan)
-            setPadding(dp(19), dp(15), dp(19), dp(15))
+            setPadding(dp(17), dp(13), dp(17), dp(13))
             val shape = GradientDrawable().apply {
                 setColor(0xFF3a414c.toInt())
                 cornerRadius = dp(12).toFloat()
