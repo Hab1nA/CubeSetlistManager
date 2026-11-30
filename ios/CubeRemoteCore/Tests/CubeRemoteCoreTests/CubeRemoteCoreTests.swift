@@ -14,11 +14,11 @@ final class NoteConventionTests: XCTestCase {
     }
 
     func testTurnNoteDefaultsAnchor() {
-        // 与 web_remote.CMD_NEXT/CMD_PREV 同号：48/49
-        XCTAssertEqual(TurnNotes.next, 48)
-        XCTAssertEqual(TurnNotes.prev, 49)
-        XCTAssertEqual(NoteNames.name(Int(TurnNotes.next)), "C2")
-        XCTAssertEqual(NoteNames.name(Int(TurnNotes.prev)), "C#2")
+        // 与 web_remote.CMD_PREV=48 / CMD_NEXT=49 同号同向
+        XCTAssertEqual(TurnNotes.prev, 48)
+        XCTAssertEqual(TurnNotes.next, 49)
+        XCTAssertEqual(NoteNames.name(Int(TurnNotes.prev)), "C2")
+        XCTAssertEqual(NoteNames.name(Int(TurnNotes.next)), "C#2")
     }
 }
 

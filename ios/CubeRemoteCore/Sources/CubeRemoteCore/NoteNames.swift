@@ -12,10 +12,10 @@ public enum NoteNames {
     }
 }
 
-/// iOS 翻谱默认锚点：与 web_remote.CMD_NEXT / CMD_PREV 同号
-/// （48=C2 下一页、49=C#2 上一页）。UI 文案只写音名不写号——号搬家时
+/// iOS 翻谱默认锚点：与 web_remote.CMD_PREV / CMD_NEXT 同号同向
+/// （48=C2 上一页、49=C#2 下一页）。UI 文案只写音名不写号——号搬家时
 /// 文案不变，与电脑端 0.16.2 迁移同规。
 public enum TurnNotes {
-    public static let next: UInt8 = 48
-    public static let prev: UInt8 = 49
+    public static let prev: UInt8 = 48
+    public static let next: UInt8 = 49
 }
