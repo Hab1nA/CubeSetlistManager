@@ -15,6 +15,9 @@ _bak_dist/
 crash.log
 crash.log.*
 
+# 外部谱面服务器源码（对方系统，本地参考不入库）
+scoreserver/
+
 # 测试/渲染输出物（工具可再生）
 _render/
 夜测_results.json
