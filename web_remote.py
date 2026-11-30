@@ -1859,13 +1859,19 @@ class _Handler(BaseHTTPRequestHandler):
             if ctl else ""
         m_pre = _re.match(r"(\d+)", pre_file)
         pre_slot = str(int(m_pre.group(1))) if m_pre else None
+        # 紫框子态：装载中/首帧就绪可区分（复查缺口 #6）。只对预载目标
+        # 探一次（内部 1s 节流缓存），其余行零 RPC
+        pre_ready = bool(pre_slot and ctl is not None
+                         and getattr(ctl, "preload_ready",
+                                     lambda: False)())
         for n in range(72, 103):
             f = __import__("midi_bridge").NOTE_MAP[n]
             nm = kbd_auto.note_name(n)
             if f is None:
                 rows.append({"note": n, "name": nm, "file": "熄屏",
                              "blackout": True, "hit": None, "loop": False,
-                             "default": False, "preloaded": False})
+                             "default": False, "preloaded": False,
+                             "ready": False})
                 continue
             base = os.path.basename(f)
             num = _re.match(r"(\d+)", base)
@@ -1882,7 +1888,9 @@ class _Handler(BaseHTTPRequestHandler):
                          "default": (not is_loop
                                      and (bool(ctl.default_for(f))
                                           if ctl else False)),
-                         "preloaded": slot is not None and slot == pre_slot})
+                         "preloaded": slot is not None and slot == pre_slot,
+                         "ready": (slot is not None and slot == pre_slot
+                                   and pre_ready)})
         self._json(200, {"videoRoot": root, "files": len(files),
                          "rows": rows})
 

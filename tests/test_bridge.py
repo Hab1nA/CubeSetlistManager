@@ -223,13 +223,20 @@ class _FCtl:
         self.last_error = ""
         self.on_state_query = None
         self.on_set_media = None
+        self._media_gen = 0
     def loop_for(self, f):                          # 借真实现（只摸 self.cfg）
         return ObsController.loop_for(self, f)
+    def hidden_file(self):
+        return None
+    def bump_media_gen(self):
+        self._media_gen += 1
     def media_state(self):
         if self.on_state_query:
             self.on_state_query()
         return self.state
-    def set_media(self, f, loop):
+    def set_media(self, f, loop, guard_gen=None):
+        if guard_gen is not None and guard_gen != self._media_gen:
+            return False                            # 代际守卫：黑场优先
         self.sets.append((f, loop))
         if self.on_set_media:
             self.on_set_media()
@@ -322,7 +329,7 @@ def test_resume_stopped_clears_flag():
 def test_default_fallback_missing_file():
     """默认文件缺失：失败即收敛 stopped（免百毫秒级重试风暴），只试一次。"""
     class _C(_FCtl):
-        def set_media(self, f, loop):
+        def set_media(self, f, loop, guard_gen=None):
             self.sets.append((f, loop))
             self.last_error = "视频文件不存在：9.mp4"
             return False
@@ -336,15 +343,17 @@ def test_default_fallback_missing_file():
 
 
 def test_fallback_flag_lifecycle():
-    """回落旗标生命周期：未设默认不触发；熄屏（blackout）清旗标；音符
-    触发（note_playing）终结回落态。"""
+    """回落旗标生命周期：未设默认不回落但 ENDED 收敛 stopped；熄屏
+    （blackout）清旗标；音符触发（note_playing）终结回落态。"""
     ctl = _FCtl({}, "OBS_MEDIA_STATE_ENDED")
     s = mb.TransportSync(ctl)
     s.note_playing("2.mp4")
     s.poll()
     assert ctl.sets == []                           # 未设默认（not armed）
+    assert s.video_state == "stopped"               # 但状态面收敛（缺口 #4）
     ctl.cfg["videoDefault"] = "3"
     s.note_playing("5.mp4")
+    s._fallback_probe_at = 0.0                      # 跨过节流窗（模拟下一拍）
     s.poll()
     assert ctl.sets == [("3.mp4", True)] and s._fallback_active is True
     s.blackout()                                    # 显式熄屏优先于回落
@@ -3993,3 +4002,117 @@ def _wait(cond, timeout=3.0):
             return True
         time.sleep(0.02)
     return cond()
+
+
+def test_ended_no_default_converges():
+    """无默认时一遍停视频 ENDED：状态面收敛 stopped（OBS 已黑，页面不得
+    恒显播放中，复查缺口 #4）；循环槽位/回落中不探测不收敛；节流生效。"""
+    events = []
+    ctl = _FCtl({}, "OBS_MEDIA_STATE_ENDED")
+    s = mb.TransportSync(ctl, on_event=events.append)
+    s.note_playing("2.mp4")
+    s.poll()
+    assert s.video_state == "stopped" and ctl.sets == []
+    assert events == ["视频播完 → 已黑场（未设默认 VJ）"]
+    # 循环槽位永不 ENDED：即使 OBS 误报也不收敛（豁免走 loop_for）
+    ctl2 = _FCtl({"videoLoops": {"2": True}}, "OBS_MEDIA_STATE_ENDED")
+    s2 = mb.TransportSync(ctl2)
+    s2.note_playing("2.mp4")
+    s2.poll()
+    assert s2.video_state == "playing"
+    # 节流：同一拍内第二次 poll 不再查 OBS
+    ctl3 = _FCtl({}, "OBS_MEDIA_STATE_ENDED")
+    s3 = mb.TransportSync(ctl3)
+    s3.note_playing("2.mp4")
+    s3.poll()
+    n = [0]
+    ctl3.on_state_query = lambda: n.__setitem__(0, n[0] + 1)
+    s3.note_playing("4.mp4")
+    s3.poll()
+    assert n[0] == 0
+
+
+def test_fallback_gen_guard_blackout_wins():
+    """双查之后、set_media 入锁之前熄屏递增代际：回落必须作废不发送
+    （黑场后默认视频不得重新上屏，复查缺口 #1）；状态面保持 stopped。"""
+    ctl = _FCtl({"videoDefault": "3"}, "OBS_MEDIA_STATE_ENDED")
+    s = mb.TransportSync(ctl)
+    s.note_playing("2.mp4")
+
+    def blackout_then_bump():
+        s.blackout()
+        ctl.bump_media_gen()          # 熄屏 stop_media 的代际递增
+    ctl.on_state_query = blackout_then_bump
+    # 双查会因 blackout 拦截——改用 set_media 前最后一刻 bump 模拟
+    # 「双查已过、OBS 入锁前」的真实窗口
+    ctl.on_state_query = None
+    orig = ctl.set_media
+    def race(f, loop, guard_gen=None):
+        ctl.bump_media_gen()          # 双查后到达的熄屏
+        return orig(f, loop, guard_gen=guard_gen)
+    ctl.set_media = race
+    s.poll()
+    assert ctl.sets == []             # 守卫生效：回落未发
+    assert s._fallback_active is False
+
+
+def test_set_media_guard_gen_obs_level(tmp_path):
+    """obs_ctrl.set_media 代际守卫：入锁后代际不符即作废（不装载不换切）；
+    不传守卫（音符触发/回零清台）不受代际影响。"""
+    ctl, ws = _ab_ctl(tmp_path)
+    ctl.bump_media_gen()
+    assert ctl.set_media("3.mp4", False, guard_gen=0) is False
+    assert ws.calls == [] or not any(
+        c[0] == "SetInputSettings" for c in ws.calls)
+    assert ctl.set_media("3.mp4", False) is True    # 无守卫照常
+    g = ctl._media_gen
+    assert ctl.set_media("4.mp4", True, guard_gen=g) is True
+
+
+def test_preload_ready_probe(tmp_path):
+    """预载首帧探测（紫框子态）：预取完成（游标>0）=就绪；ERROR/未预载/
+    未连接=False；1s 节流缓存，换目标即失效。"""
+    ctl, ws = _ab_ctl(tmp_path)
+    assert ctl.preload_ready() is False             # 未预载零 RPC
+    n0 = len(ws.calls)
+    assert ctl.preload_ready() is False
+    assert len(ws.calls) == n0
+    assert ctl.preload("3.mp4") is True
+    ws.media["舞台视频 B"] = "OBS_MEDIA_STATE_PAUSED"
+
+    class _Cur(_FakeWS):
+        pass
+    # _FakeWS 不带游标：包一层给隐藏侧游标
+    orig = ws.request
+    def with_cursor(kind, payload=None, **kw):
+        r = orig(kind, payload, **kw)
+        if kind == "GetMediaInputStatus":
+            r = dict(r, mediaCursor=120)
+        return r
+    ws.request = with_cursor
+    assert ctl.preload_ready() is True
+    n1 = len(ws.calls)
+    assert ctl.preload_ready() is True              # 缓存命中不再发 RPC
+    assert len(ws.calls) == n1
+    ws.media["舞台视频 B"] = "OBS_MEDIA_STATE_ERROR"
+    ctl._ready_cache = (0.0, None, False)           # 跨节流窗
+    assert ctl.preload_ready() is False             # ERROR=未就绪
+    ctl._ws = None
+    assert ctl.preload_ready() is False             # 断连零 RPC
+
+
+def test_fallback_gen_guard_window_a():
+    """窗 A（对抗审查 P2）：熄屏在 media_state 往返期间完成（快照已取、
+    双查尚未收敛）——守卫必须拦下回落。快照若放在双查之后取，此窗会
+    拿到新代际放行，黑场后默认视频重新上屏。"""
+    ctl = _FCtl({"videoDefault": "3"}, "OBS_MEDIA_STATE_ENDED")
+    s = mb.TransportSync(ctl)
+    s.note_playing("2.mp4")
+
+    def stop_during_probe():
+        ctl.bump_media_gen()          # stop_media 完成（gen++）
+        s.blackout()                  # sync.blackout 紧随其后
+    ctl.on_state_query = stop_during_probe
+    s.poll()
+    assert ctl.sets == []             # 快照早于熄屏 → 守卫作废
+    assert s.video_state == "stopped" and s._fallback_active is False

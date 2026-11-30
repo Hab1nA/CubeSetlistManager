@@ -1881,8 +1881,11 @@ class App:
             # watch 刚 reset、ever_live 恒 False，用它会把告警永远哑掉
             return
         if self.mtc.position() == pre:
-            self.q.put("工程未响应定位：《%s》时码未变化，请检查 DAW 已勾 "
-                       "MMC Slave 且输入口与 MMC 输出口为同一虚拟口" % label)
+            hint = ("请检查 Studio One「选项→高级→同步」已勾同步到外部设备"
+                    "且 MIDI 时间码源选为直控口"
+                    if self.facts.get("name") == "studioone" else
+                    "请检查 DAW 已勾 MMC Slave 且输入口与 MMC 输出口为同一虚拟口")
+            self.q.put("工程未响应定位：《%s》时码未变化，%s" % (label, hint))
 
     # ---- 新前端（webui/平板 /app 页）命令面：主线程执行，经 calls 投递 ----
 
@@ -2157,7 +2160,12 @@ class App:
                     # 改名：删旧 A/B 源对（含场景项），防孤儿源叠画；删除
                     # 后就地补建新名源对（见 retire_names）。未连接=跳过
                     # （重连校准只建不删，孤儿待下次改名清理）
-                    ctl.retire_names(old)
+                    if ctl.retire_names(old):
+                        sync = getattr(self, "sync", None)
+                        if sync is not None:
+                            # 旧源已删、新源空文件=画面归黑：状态面同步
+                            # 收敛，不得滞留 playing（复审 retire 缺口）
+                            sync.blackout()
             mon_prev = None
             if mon is not None:
                 mon_prev = ctl.cfg.get("projectorMonitor", "") or ""
@@ -3794,8 +3802,10 @@ class App:
                     self.mtc = None
             if time.monotonic() - _t0 > 2.0:
                 return
-            # MMC 输出口（成功时 _open_mmc_out 自带一条日志）
-            if (self.facts.get("name") == "cubase" and self.clock_hint
+            # 定位输出口（成功时 _open_mmc_out 自带一条日志）：双底座都要
+            # 自愈——_goto_send 发送失败对两底座统一弃口，只补 Cubase 会让
+            # S1 弃口后永不重开，后续跳点退化为完整工程切换
+            if (self.facts.get("via_mr") and self.clock_hint
                     and self.mmc_out is None):
                 self._open_mmc_out(quiet=True)
             # 键盘自动化口（switcher 门：收发器没起来时键盘口开了也没人
@@ -3864,15 +3874,21 @@ class App:
             if sync is not None \
                     and getattr(sync, "_last_note", 0.0) != t_mark:
                 return
+            # 回零清台=用户最新意图，允许点亮黑场：不带代际守卫
             if target and ctl.set_media(target, True):
                 if sync is not None:
                     sync.fallback_start(target)
                 self.q.put("回零 → 默认 VJ 循环")
                 return
-            if target:
-                self.q.put("回零默认回落失败：%s，已熄屏" % ctl.last_error)
-            if ctl.stop_media() and sync is not None:
-                sync.blackout()
+            err = ctl.last_error if target else ""
+            if ctl.stop_media():
+                if sync is not None:
+                    sync.blackout()
+                if target:
+                    self.q.put("回零默认回落失败：%s，已熄屏" % err)
+            elif target:
+                self.q.put("回零默认回落失败：%s，熄屏未生效:%s"
+                           % (err, ctl.last_error))
 
         threading.Thread(target=apply, daemon=True).start()
 

@@ -2707,7 +2707,9 @@ async function refreshVjMap(root, force) {
             : "视频库中未找到 " + row.file + "，可按「N 描述」命名放入视频目录")
             + " · 现况" + (mode === "default" ? "默认回落"
                 : mode === "loop" ? "循环" : "播一遍停")
-            + (row.preloaded ? " · 待提交（松开 C2 上屏）" : "")
+            + (row.preloaded ? (row.ready
+                ? " · 待提交，首帧就绪（松开 C2 上屏）"
+                : " · 待提交，装载中（松开 C2 上屏）") : "")
             + " · 点击切换为" + (mode === "default" ? "播一遍停"
                 : mode === "loop" ? "默认回落" : "循环");
         const flip = () => toggleVjLoop(cell, row);
@@ -2727,7 +2729,8 @@ async function refreshVjMap(root, force) {
       sub.className = "s-sub";
       sub.textContent = row.blackout ? "熄灭投影画面"
           : (row.hit ? "已就位" : "缺视频")
-            + (row.preloaded ? " · 待提交" : "");
+            + (row.preloaded ? (row.ready ? " · 待提交 就绪"
+                : " · 待提交 装载中") : "");
       cell.append(n, f, sub);
       box.appendChild(cell);
     });

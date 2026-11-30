@@ -288,6 +288,9 @@ class ObsController:
         self._hidden_file = None
         self._hidden_path = None
         self._media_gen = 0
+        # 预载首帧探测缓存 (时刻, (文件名,路径), 就绪?)：/vjmap 5s 轮询紫框
+        # 子态用，节流防白烧 RPC；_load_hidden 每次装载主动失效
+        self._ready_cache = (0.0, None, False)
 
     # ---- 生命周期 ----
 
@@ -311,25 +314,31 @@ class ObsController:
 
     # ---- 对外动作（永不抛） ----
 
-    def set_media(self, file_rel, loop):
+    def set_media(self, file_rel, loop, guard_gen=None):
         """切到 file_rel 从头播放；loop=True 即幕间循环模式。A/B 双源换切
         （无黑闪）：文件先装载到隐藏侧（装载不可见；同值合并不重载——
         预载过的槽位零装载开销），显式 RESTART 从头起播（不赌
         restart_on_activate 默认值，装载时已统一关掉该隐式重播），开新侧、
         等真正起播、再关旧侧——旧画面持续在屏直到新画面就绪，消除单源
-        换文件的重载空窗（黑闪根因，2026-11-22 改双源；11-23 加预载）。"""
+        换文件的重载空窗（黑闪根因，2026-11-22 改双源；11-23 加预载）。
+        guard_gen=调用方快照的媒体代际：入锁后不符即作废（熄屏/全停已
+        递增代际，黑场后迟到的回落不得重新上屏）；音符触发不传——新的
+        显式触发允许点亮黑场。"""
         path = self._abs_path(file_rel)
         if path is None:
             self.last_error = "视频文件不存在：%s" % file_rel
             return False
         def do(ws):
+            if guard_gen is not None and guard_gen != self._media_gen:
+                raise _Abort()
             new_name = self._hidden_name()
             self._load_hidden(ws, new_name, path, loop)
             ws.request("TriggerMediaInputAction", {
                 "inputName": new_name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
             self._swap(ws, new_name)
-        return self._act(file_rel + ("（循环）" if loop else ""), do)
+        return self._act(file_rel + ("（循环）" if loop else ""), do,
+                         abort_ok=guard_gen is not None)
 
     def preload(self, file_rel, loop=False):
         """预载：把 file_rel 装载到隐藏侧（disabled 场景项不播不响=纯装载），
@@ -408,14 +417,43 @@ class ObsController:
     def bump_media_gen(self):
         """作废在途媒体提交（熄屏/全停/回零/换工程调用）：已在飞的
         commit_preload 完成时发现代际不符即放弃交换，黑场后不得复活。
-        锁外递增（RLock 语义不需要，但调用方可能在其它动作回调里触发）：
-        裸 int 自增在 CPython 下原子，且只被比较不参与复合条件。"""
+        锁外递增（调用方可能在其它动作回调里触发）：增广赋值非单字节码，
+        并发 bump 理论上可丢一次递增——丢失不可用于复活（真实 stop 在
+        锁内还会再 bump，事务有效性另由锁内代际比对守卫）。"""
         self._media_gen += 1
 
     def preload_state(self):
         """预载态快照：(目标文件名, 已装载?)；未预载=(None, False)。"""
         with self._lock:
             return self._hidden_file, self._hidden_file is not None
+
+    def preload_ready(self):
+        """预载目标首帧是否已预取（紫框「就绪」子态展示；ERROR/查不到=
+        False）。隐藏侧不 active，预取完成后源停在首帧（PAUSED/游标>0）
+        ——与提交路径的 PLAYING+游标前进判据不同，这里只做展示级近似，
+        提交时仍由 _wait_ready_inline 严格判定。1s 节流缓存，键=(文件名,
+        路径)且每次装载主动失效（同 basename 换文件/重预载不得误报就绪）；
+        未预载/未连接零 RPC。RPC 必须持 _lock——ObsWs 线程不安全，锁外
+        发请求会窃取看门狗/动作的响应致其超时断链（对抗审查 P1）。"""
+        now = time.time()
+        with self._lock:
+            name, path = self._hidden_file, self._hidden_path
+            if not name or self._ws is None:
+                return False
+            t, key, r = self._ready_cache
+            if key == (name, path) and now - t < 1.0:
+                return r
+            try:
+                st = self._ws.request("GetMediaInputStatus",
+                                      {"inputName": self._hidden_name()},
+                                      timeout=0.5)
+            except (ObsError, OSError):
+                return False    # 失败不缓存：下一轮再探
+            pos = st.get("mediaCursor")
+            ready = (st.get("mediaState") != "OBS_MEDIA_STATE_ERROR"
+                     and pos is not None and pos > 0)
+            self._ready_cache = (now, (name, path), ready)
+            return ready
 
     def commit_preload(self):
         """提交预载目标（C2 note off）：**在开可见之后**才 RESTART 并等首帧。
@@ -640,6 +678,8 @@ class ObsController:
             "overlay": True})
         self._hidden_file = os.path.basename(path) if path else None
         self._hidden_path = path or None
+        # 重载即失效就绪缓存：残留态（上一文件的 ENDED/游标>0）不得误报
+        self._ready_cache = (0.0, None, False)
 
     def _swap(self, ws, new_name):
         """可见性换切到 new_name：先开新侧（旧侧还压着画面，装载/起播都

@@ -774,33 +774,41 @@ class TransportSync:
                 "默认回落" if self._fallback_active else "循环槽位"))
 
     def _default_fallback(self):
-        """默认 VJ 回落看守：一遍停视频播完（OBS clear_on_media_end 已把
-        画面清黑）后自动切到默认槽位循环，把「黑屏等下一条触发」填成默认
-        画面。只认 playing 态——熄屏/全停/回零收敛置 stopped 天然抑制
-        （显式熄屏优先于回落），暂停定格也不抢；循环槽位永不 ENDED、不经
-        此路。默认已设（armed）才查 OBS——media_state 是一个网络往返，
-        未设默认的常规场次零开销；设了默认且视频在播时按
-        FALLBACK_PROBE_SEC 节流（每 100ms 轮询一次会白烧 10 RPC/s，还会
-        拉长看门狗与其它 OBS 动作的锁等待）。"""
-        target = default_target(self.ctl.cfg)
-        if target is None:
-            return
+        """默认 VJ 回落看守 + ENDED 状态收敛：一遍停视频播完（OBS
+        clear_on_media_end 已把画面清黑）后自动切到默认槽位循环，把
+        「黑屏等下一条触发」填成默认画面；未设默认时也要收敛 stopped
+        ——否则 OBS 已黑而页面恒显「播放中」（复查缺口 #4）。只认
+        playing 态——熄屏/全停/回零收敛置 stopped 天然抑制（显式熄屏
+        优先于回落），暂停定格也不抢；循环槽位永不 ENDED、不经此路。
+        探测按 FALLBACK_PROBE_SEC 节流（每 100ms 轮询一次会白烧
+        10 RPC/s，还会拉长看门狗与其它 OBS 动作的锁等待）。"""
         now = time.time()
         if now - getattr(self, "_fallback_probe_at", 0.0) \
                 < FALLBACK_PROBE_SEC:
             return
-        self._fallback_probe_at = now
-        # 有待提交的预载目标时不得回落：两者共用同一个隐藏侧，回落会
-        # 覆盖用户刚选好的视频（P1-4），松开 C2 就上错片
-        try:
-            if self.ctl.hidden_file():
-                return
-        except Exception:
-            pass
         with self._lock:
             if self.video_state != "playing" or self._fallback_active:
                 return
             cur, t_note = self.current_video, self._last_note
+        if self.ctl.loop_for(cur):
+            return          # 循环槽位永不 ENDED：不探测（误报也不收敛）
+        target = default_target(self.ctl.cfg)
+        # 有待提交的预载目标时不回落：两者共用同一个隐藏侧，回落会
+        # 覆盖用户刚选好的视频（P1-4），松开 C2 就上错片；无默认的
+        # ENDED 状态收敛不受预载影响（只翻本地状态面，不动 OBS）
+        if target is not None:
+            try:
+                if self.ctl.hidden_file():
+                    return
+            except Exception:
+                pass
+        self._fallback_probe_at = now
+        # 代际快照必须在 media_state **之前**取（对抗审查 P2）：media_state
+        # 与 stop_media 同持 ctl._lock 串行——快照后完成的熄屏必被守卫拦下；
+        # 快照前已完成的熄屏则 media_state 读到的是停后态（≠ENDED）直接返回。
+        # 若放在双查之后取，「双查→快照」窗里完成的熄屏会拿到新代际放行，
+        # 黑场后默认视频重新上屏（复查缺口 #1）
+        gen = getattr(self.ctl, "_media_gen", None)
         if self.ctl.media_state() != "OBS_MEDIA_STATE_ENDED":
             return
         with self._lock:
@@ -810,12 +818,16 @@ class TransportSync:
             if (self.video_state != "playing" or self.current_video != cur
                     or self._last_note != t_note):
                 return
-        if self.ctl.set_media(target, True):
-            # set_media 的网络往返期间新触发/熄屏/回零清台可能已改现场
+        if target is None:
+            # 无默认：画面已黑，收敛状态面（条件翻牌，迟到写不盖新现场）
+            if self._set_state_if("playing", "stopped"):
+                self.on_event("视频播完 → 已黑场（未设默认 VJ）")
+            return
+        if self.ctl.set_media(target, True, guard_gen=gen):
+            # set_media 的网络往返期间新触发/回零清台可能已改现场
             # （双查之后到达的迟到者）：复验磁吸窗（触发意图已记）与
-            # 状态面（blackout 等非音符写者）——只拦回落旗标落账，不
-            # 撒谎（画面由下一次触发自愈）。预载音符不记磁吸窗（on_note
-            # 口径）不会被误算（复审 R2/R3）
+            # 状态面（blackout 等非音符写者）——只拦回落旗标落账。
+            # 预载音符不记磁吸窗（on_note 口径）不会被误算（复审 R2/R3）
             with self._lock:
                 if (self._last_note != t_note
                         or self.video_state != "playing"
@@ -823,6 +835,12 @@ class TransportSync:
                     return
             self.fallback_start(target)
             self.on_event("视频播完 → 默认 VJ 循环")
+        elif getattr(self.ctl, "_media_gen", None) != gen:
+            # 代际作废=黑场/取消优先，静默让路（收敛归熄屏路径；取消时
+            # 视频仍在播不得误 blackout）。ponytail: 真失败后恰被第三方
+            # 递增代际（如改名 retire）会漏报漏收敛——窄组合，升级路径=
+            # set_media 返回可区分的作废哨兵
+            return
         else:
             # 默认文件缺失/断连：收敛 stopped 免百毫秒级重试风暴（画面
             # 本已黑/定格），失败原因浮 last_error

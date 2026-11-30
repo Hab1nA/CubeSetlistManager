@@ -336,8 +336,15 @@ def test_vjmap_endpoint(tmp_path):
         d = _get(port, "/vjmap")
         r74 = next(r for r in d["rows"] if r["note"] == 74)
         assert r74["preloaded"] is True
+        assert r74["ready"] is False                   # 未连接：装载中子态
         r72b = next(r for r in d["rows"] if r["note"] == 72)
-        assert r72b["preloaded"] is False
+        assert r72b["preloaded"] is False and r72b["ready"] is False
+        app.ctl.preload_ready = lambda: True           # 模拟首帧已预取
+        d = _get(port, "/vjmap")
+        r74r = next(r for r in d["rows"] if r["note"] == 74)
+        assert r74r["preloaded"] is True and r74r["ready"] is True
+        r72r = next(r for r in d["rows"] if r["note"] == 72)
+        assert r72r["ready"] is False                  # 就绪只归预载目标
         app.ctl.cfg["videoLoops"] = {"2": True}        # 手改出并存（槽2 双标）
         d = _get(port, "/vjmap")
         r2x = next(r for r in d["rows"] if r["note"] == 73)
@@ -509,12 +516,13 @@ def test_set_video_mode_rollback_on_save_failure(monkeypatch):
 
 class _ResetCtl:
     """回零清台用假 ctl：set/stop/pause 记账，成败可配。"""
-    def __init__(self, cfg=None, ok=True):
+    def __init__(self, cfg=None, ok=True, stop_ok=True):
         self.cfg = cfg or {}
         self.sets = []
         self.stops = 0
         self.pauses = 0
         self.ok = ok
+        self.stop_ok = stop_ok
         self.last_error = ""
     def set_media(self, f, loop):
         self.sets.append((f, loop))
@@ -523,7 +531,9 @@ class _ResetCtl:
         return self.ok
     def stop_media(self):
         self.stops += 1
-        return True
+        if not self.stop_ok:
+            self.last_error = "OBS 未连接"
+        return self.stop_ok
     def pause_media(self):
         self.pauses += 1
         return True
@@ -576,6 +586,21 @@ def test_vj_reset_stage_default_missing_file():
     sg.App._vj_reset_stage(app)
     assert _wait(lambda: ctl.sets == [("9.mp4", True)] and ctl.stops == 1)
     assert _wait(lambda: sync.video_state == "stopped")
+    assert _wait(lambda: any("已熄屏" in m for m in app.q._l))
+
+
+def test_vj_reset_stage_obs_down_no_early_blackout_claim():
+    """回零清台：默认缺失且 OBS 断开（stop 也失败）→ 日志不得提前宣称
+    「已熄屏」，须报熄屏未生效；state 不收敛（画面未动，不撒谎）。"""
+    ctl = _ResetCtl({"videoDefault": "9"}, ok=False, stop_ok=False)
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    sg.App._vj_reset_stage(app)
+    assert _wait(lambda: ctl.stops == 1)
+    assert _wait(lambda: any("熄屏未生效" in m for m in app.q._l))
+    assert not any("已熄屏" in m for m in app.q._l)
+    assert sync.video_state == "playing"            # 未确认不动 state
 
 
 def test_daw_proj_here(monkeypatch):
@@ -2081,3 +2106,59 @@ def test_plimport_lite_rejected():
         assert code == 403 and "导入" in body["error"]
     finally:
         srv.shutdown()
+
+
+def test_heal_reopens_goto_out_for_both_daws():
+    """定位输出口自愈双底座：_goto_send 发送失败对两底座统一弃口，
+    自愈轮只补 Cubase 会让 S1 弃口后永不重开（复查缺口 #3）。"""
+    for name in ("cubase", "studioone"):
+        calls = []
+        app = types.SimpleNamespace(
+            _startup_done=True, port=None, ctl=None, sync=None,
+            watch=None, clock_port=None, clock_hint="Clock",
+            vj_hint="", kb_port=None, kb_hint="", switcher=None,
+            web=None, mmc_out=None, facts={"name": name, "via_mr": True},
+            q=_Q(), _open_mmc_out=lambda quiet=False: calls.append(quiet))
+        sg.App._heal_link_ports(app)
+        assert calls == [True], name
+
+
+def test_goto_ack_hint_per_daw():
+    """GOTO 无回执告警文案分底座：S1 走 MTC 全帧，不得误导去勾
+    MMC Slave（复查缺口 #3）。"""
+    for name, want, unwanted in (
+            ("cubase", "MMC Slave", "时间码源"),
+            ("studioone", "时间码源", "MMC Slave")):
+        q = _Q()
+        mtc = types.SimpleNamespace(qf_seen=True, position=lambda: 5.0)
+        app = types.SimpleNamespace(
+            _goto_ack=(5.0, time.time() - 2.0, "歌一"),
+            mtc=mtc, facts={"name": name}, q=q)
+        sg.App._check_goto_ack(app)
+        assert len(q._l) == 1 and want in q._l[0] and unwanted not in q._l[0]
+
+
+def test_apply_obs_rename_converges_state():
+    """媒体源改名 retire 成功=旧源删、新源空文件画面归黑：状态面必须
+    收敛 stopped，不得滞留 playing（复审 retire 缺口）；retire 失败
+    （未连接跳过）画面未动不收敛。"""
+    class _Ctl:
+        def __init__(self, ok):
+            self.cfg = {"mediaInput": "旧名"}
+            self.ok = ok
+        def retire_names(self, old):
+            return self.ok
+
+    class _Sync:
+        def __init__(self):
+            self.blacks = 0
+        def blackout(self):
+            self.blacks += 1
+
+    for ok, want in ((True, 1), (False, 0)):
+        sync = _Sync()
+        app = types.SimpleNamespace(
+            ctl=_Ctl(ok), sync=sync, _obs_apply_lock=threading.Lock(),
+            q=_Q())
+        sg.App._apply_obs_web(app, None, "新名", None, None)
+        assert sync.blacks == want
