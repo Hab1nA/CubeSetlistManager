@@ -5,7 +5,8 @@
 临时换成最小冒烟配置（launchAppsOnStart/obs.autoStart 关、端口提示全空
 → 不拉 DAW/OBS），结束还原真实配置。loopMIDI 是产品无条件保活项
 （11-04 定案，与总闸解耦），最小配置下仍可能被拉起——按 PID 快照只清
-冒烟期间新出现的 loopMIDI/OBS 进程，不动用户原有进程。"""
+冒烟期间新出现的 loopMIDI 进程，不动用户原有进程；OBS 由最小配置保证
+不拉，冒烟期间出现的必是用户自己的，不碰。"""
 import json
 import os
 import pathlib
@@ -37,28 +38,34 @@ SMOKE_CFG = {
 
 
 def _backend_pids():
-    """loopMIDI/OBS 进程 PID 表（冒烟前后快照比对用）。"""
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                         capture_output=True, text=True).stdout
+    """冒烟可能连带拉起的进程 PID 表；快照失败返回 None——调用方不得
+    据此清理（空表当差集会误杀用户原有进程）。"""
+    try:
+        r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
     pids = {}
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         parts = [p.strip('"') for p in line.split('","')]
-        if len(parts) >= 2 and parts[0].lower().startswith(
-                ("loopmidi", "obs64", "obs32")):
+        if len(parts) >= 2 and parts[0].lower().startswith("loopmidi"):
             pids[parts[1]] = parts[0]
     return pids
 
 
 real_cfg = CFG.read_bytes() if CFG.exists() else None
 pre_pids = _backend_pids()
-CFG.write_text(json.dumps(SMOKE_CFG, ensure_ascii=False, indent=1),
-               encoding="utf-8")
-env = dict(os.environ)
-env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-    "--remote-debugging-port=%d --remote-allow-origins=*" % CDP)
-proc = subprocess.Popen([EXE], env=env)
-tab = None
+proc = None
 try:
+    CFG.write_text(json.dumps(SMOKE_CFG, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    env = dict(os.environ)
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+        "--remote-debugging-port=%d --remote-allow-origins=*" % CDP)
+    proc = subprocess.Popen([EXE], env=env)
+    tab = None
     for _ in range(50):
         time.sleep(1.0)
         try:
@@ -117,18 +124,37 @@ try:
         sys.exit("SMOKE FAIL: " + str(bad) + " " + str(checks["errs"]))
     print("SMOKE PASS")
 finally:
-    proc.terminate()
+    restore_failed = False
+    if proc is not None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=10)
+        except Exception:
+            pass
+    # 还原真实配置（原本无 config 则恢复缺席）。还原失败必须出声：
+    # 此时 dist 里留着冒烟配置，下一次真跑 exe 会发现行为全不对。
     try:
-        proc.wait(timeout=10)
-    except Exception:
-        proc.kill()
-    # 还原真实配置（原本无 config 则恢复缺席）
-    if real_cfg is not None:
-        CFG.write_bytes(real_cfg)
-    elif CFG.exists():
-        CFG.unlink()
-    # 只清冒烟期间新出现的 loopMIDI/OBS（产品保活拉起的孤儿）；
-    # DAW 由最小配置保证不拉，新出现的 DAW 必是用户自己的，不动
-    for pid in _backend_pids().keys() - pre_pids.keys():
-        subprocess.run(["taskkill", "/F", "/PID", pid],
-                       capture_output=True)
+        if real_cfg is not None:
+            CFG.write_bytes(real_cfg)
+        elif CFG.exists():
+            CFG.unlink()
+    except OSError as e:
+        restore_failed = True
+        print("WARN: 冒烟配置还原失败（%s）：%s" % (CFG, e))
+        try:
+            CFG.with_suffix(".smoke.bak").write_bytes(real_cfg or b"")
+        except OSError:
+            pass
+    # 只清冒烟期间新出现的 loopMIDI（产品保活拉起的孤儿）；快照失败
+    # 或本次快照失败都不清（差集不可信=会误杀用户进程）
+    if pre_pids is not None:
+        post = _backend_pids()
+        if post is not None:
+            for pid in post.keys() - pre_pids.keys():
+                if pid.isdigit():
+                    subprocess.run(["taskkill", "/F", "/PID", pid],
+                                   capture_output=True)

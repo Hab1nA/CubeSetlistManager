@@ -750,6 +750,31 @@ def test_preload_exception_not_fires_stale_on_done(monkeypatch):
         sw.stop()
 
 
+def test_preload_exception_forgets_state(monkeypatch):
+    """预载发送路径抛异常：可能已发出部分 BS，琴上实况未知，必须清账
+    （否则下一触发被裁成单条 PC，可能落进错误 bank）。"""
+    logs = []
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom")
+        return None
+
+    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    monkeypatch.setattr(kbd_auto, "send_slot", flaky)
+    try:
+        sw._mode = 0
+        sw.submit_preload({"msb": 87, "lsb": 0, "pc": 5}, "E4")
+        assert _wait(lambda: sw._bank == (87, 0, 0))
+        sw.submit_preload({"msb": 87, "lsb": 2, "pc": 9}, "F4")
+        assert _wait(lambda: sw._bank is None), "预载异常未清账"
+        assert any("预载异常" in m for m in logs)
+    finally:
+        sw.stop()
+
+
 def test_kb_preload_cc_end_to_end():
     """CC18/19 入口：命中映射提交预载、未映射告警一次、非槽位值静默
     （轨复位 0/区外音）、切歌中（ctrl.busy）静默忽略。"""

@@ -3954,6 +3954,68 @@ def _wait(cond, timeout=3.0):
     return cond()
 
 
+def test_score_late_device_inherits_cmd(monkeypatch):
+    """提前判发把先到设备推走后，封顶窗内迟到的第二个设备音符继承同一
+    命令补推（旧 100ms 固定窗的归并语义）；不得报组合非法。"""
+    reports, pushed = [], []
+    reg = web_remote.DeviceRegistry(
+        [{"slot": 1, "name": "A", "ip": "192.168.137.2", "enabled": True},
+         {"slot": 2, "name": "B", "ip": "192.168.137.3", "enabled": True}],
+        reports.append)
+    monkeypatch.setattr(
+        web_remote, "push_async",
+        lambda dev, d, port, rep: pushed.append((dev["slot"], d)))
+    hub = web_remote.ScoreTurnHub(reg, lambda: 8766, reports.append,
+                                  silence=0.05)
+    try:
+        hub.submit(48)
+        hub.submit(72)                    # 设备 1：凑齐即判先推
+        assert _wait(lambda: (1, "prev") in pushed), "先到设备未提前推"
+        hub.submit(73)                    # 封顶窗内迟到的设备 2
+        assert _wait(lambda: (2, "prev") in pushed), "迟到设备未继承命令补推"
+        assert "翻谱组合非法" not in "".join(reports)
+    finally:
+        hub.close()
+
+
+def test_score_worker_delay_keeps_batch(monkeypatch):
+    """worker 被上一批推送阻塞期间入队的整组音符：出队时不得按入队时刻
+    判过期拆窗（拆窗=命令与设备分开成窗、整组翻页丢失）。"""
+    reports, pushed = [], []
+    reg = web_remote.DeviceRegistry(
+        [{"slot": 1, "name": "A", "ip": "192.168.137.2", "enabled": True},
+         {"slot": 2, "name": "B", "ip": "192.168.137.3", "enabled": True},
+         {"slot": 3, "name": "C", "ip": "192.168.137.4", "enabled": True}],
+        reports.append)
+    gate = threading.Event()
+    calls = {"n": 0}
+
+    def slow_push(dev, d, port, rep):
+        pushed.append((dev["slot"], d))
+        calls["n"] += 1
+        if calls["n"] == 1:
+            gate.wait(1.0)                # 卡住 worker 出队循环
+
+    monkeypatch.setattr(web_remote, "push_async", slow_push)
+    hub = web_remote.ScoreTurnHub(reg, lambda: 8766, reports.append,
+                                  silence=0.05)
+    try:
+        hub.submit(48)
+        hub.submit(72)                    # 第一批：fire 后 push 阻塞
+        assert _wait(lambda: calls["n"] >= 1)
+        hub.submit(49)
+        hub.submit(73)                    # 第二组在阻塞期整体入队
+        hub.submit(74)
+        time.sleep(0.2)                   # 入队时刻比出队早 > COMBO_WINDOW
+        gate.set()
+        assert _wait(lambda: (2, "next") in pushed and (3, "next") in pushed), \
+            "同组音符被按入队时刻拆窗，设备翻页丢失"
+        assert "翻谱组合非法" not in "".join(reports)
+    finally:
+        gate.set()
+        hub.close()
+
+
 def test_ended_no_default_converges():
     """无默认时一遍停视频 ENDED：状态面收敛 stopped（OBS 已黑，页面不得
     恒显播放中，复查缺口 #4）；循环槽位/回落中不探测不收敛；节流生效。"""

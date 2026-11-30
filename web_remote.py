@@ -271,7 +271,9 @@ class ScoreTurnHub:
     按窗口收集音符判组合（设计第五节），推送每设备独立线程。凑齐即判：
     合法组合（恰一命令+≥1设备）到手且静默 silence 秒无新音符即提前推，
     不等满 COMBO_WINDOW（固定 100ms 窗保留为封顶兜底——慢链路多设备仍
-    被兜住；探针 tools/probe_turn_gap.py 校准本链路的静默值）。silence=0
+    被兜住：晚于静默窗到达的后续设备音符在命令落地后 COMBO_WINDOW 内
+    继承该命令补推，只有迟到命令音符另起一窗报非法；探针
+    tools/probe_turn_gap.py 校准本链路的静默值）。silence=0
     禁用提前判=完全旧的固定窗行为。"""
 
     def __init__(self, registry, tasker_port, report, clock=None, silence=0.05):
@@ -282,6 +284,7 @@ class ScoreTurnHub:
         self._silence = max(0.0, float(silence or 0.0))
         self.q = queue.Queue()
         self._alive = True
+        self._last_cmd = None                  # (命令, 命令窗截止时刻)：迟到设备继承
         threading.Thread(target=self._loop, daemon=True).start()
 
     def submit(self, note):
@@ -300,8 +303,11 @@ class ScoreTurnHub:
                 if first[1] is None:
                     break
                 batch = {first[1]}
-                last_at = first[0]
-                deadline = first[0] + COMBO_WINDOW
+                arrived = first[0]             # 本批最早音符入队时刻（到达时刻）
+                # 窗口/静默均按出队时刻计（入队时刻只反映回调线程，worker
+                # 被调度延迟时用它会把同批已入队音符误判过期拆到下一窗）
+                last_at = self._clock()
+                deadline = last_at + COMBO_WINDOW
                 while True:                    # 固定窗口收满即判；窗口外=新组合
                     wait = deadline - self._clock()
                     if self._silence > 0 and combo_ready(batch):
@@ -320,10 +326,11 @@ class ScoreTurnHub:
                         self._alive = False
                         break
                     batch.add(n)
-                    last_at = _t
+                    arrived = min(arrived, _t)
+                    last_at = self._clock()
                 if not self._alive:
                     break
-                self._fire(batch)
+                self._fire(batch, arrived)
             except Exception as e:
                 # worker 绝不允许静默死亡（死=翻谱推送全场失效且零日志）
                 try:
@@ -332,12 +339,27 @@ class ScoreTurnHub:
                 except Exception:
                     pass
 
-    def _fire(self, batch):
+    def _fire(self, batch, arrived):
+        s = set(batch)
+        if not (s & {CMD_PREV, CMD_NEXT}) and self._last_cmd:
+            # 迟到设备音符：提前判发已把同手势的先到设备推出去了，落在
+            # 上一窗（首音符入队起 COMBO_WINDOW）内的后续设备继承该命令
+            # 补推——与旧 100ms 固定窗的归并语义一致；迟到命令音符仍走
+            # 原判定（非法另起一窗）。
+            cmd, win_end = self._last_cmd
+            devs = sorted(s & set(DEV_NOTES))
+            if devs and arrived <= win_end:
+                self._push(cmd, devs)
+                return
         try:
-            cmd, devs = combo_evaluate(batch)
+            cmd, devs = combo_evaluate(s)
         except ValueError as e:
             self._report("翻谱组合非法，已忽略：%s" % e)
             return
+        self._last_cmd = (cmd, arrived + COMBO_WINDOW)
+        self._push(cmd, devs)
+
+    def _push(self, cmd, devs):
         dir_ = "prev" if cmd == CMD_PREV else "next"
         for dev in self.registry.targets(devs):
             push_async(dev, dir_, self._tasker_port(), self._report)

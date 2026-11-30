@@ -792,7 +792,9 @@ class ToneSwitcher:
                 try:
                     self._send_preload(got[1], got[2], got[3])
                 except Exception as e:
-                    # 预载绝不许静默杀死发送线程（同主分支纪律）
+                    # 预载绝不许静默杀死发送线程（同主分支纪律）；异常时
+                    # 可能已发出部分 BS，琴上实况未知，清账保守
+                    self._forget_state()
                     try:
                         self._log("音色预载异常，已恢复：%s: %s"
                                   % (type(e).__name__, e))
