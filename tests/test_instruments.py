@@ -89,6 +89,18 @@ def test_builtins_load_and_public_defs():
     assert ax["shift"]["same"] == "skip"
 
 
+def test_public_defs_source_flags(tmp_path, monkeypatch):
+    """声明清单带来源：内置=builtin，外部带文件名（前端据此给删除按钮）。"""
+    defs = instruments.public_defs(instruments.load_plugins()[0])
+    assert [d["source"] for d in defs] == ["builtin", "builtin"]
+    assert defs[0]["file"] is None
+    monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    (tmp_path / "demo_synth.py").write_text(GOOD, encoding="utf-8")
+    plugins, _errs = instruments.load_plugins()
+    ext = [d for d in instruments.public_defs(plugins) if d["id"] == "demo"][0]
+    assert ext["source"] == "file" and ext["file"] == "demo_synth.py"
+
+
 def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
     (tmp_path / "demo_synth.py").write_text(GOOD, encoding="utf-8")

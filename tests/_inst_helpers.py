@@ -41,7 +41,7 @@ class FakeSwitcher:
         pass
 
     def stop(self):
-        pass
+        self.stopped = True
 
 
 def make_insts():

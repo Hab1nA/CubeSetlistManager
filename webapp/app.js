@@ -3278,12 +3278,28 @@ async function refreshInstruments() {
       const k = document.createElement("span");
       k.className = "k";
       k.textContent = def.name;
+      const end = document.createElement("span");
+      end.className = "inst-row-end";
       const v = document.createElement("span");
       v.className = "v";
       v.textContent = "音符 " + noteName(def.slots[0]) + "–"
           + noteName(def.slots[1]) + (def.shift
-              ? " · 移调 CC" + def.shift.cc + " ±" + def.shift.limit : "");
-      row.append(k, v);
+              ? " · 移调 CC" + def.shift.cc + " ±" + def.shift.limit : "")
+          + (def.source === "file" ? " · 外部" : " · 内置");
+      end.appendChild(v);
+      if (def.source === "file") {
+        const del = document.createElement("button");
+        del.className = "btn ghost xs s-clear";
+        del.textContent = "删除";
+        del.title = "删除插件文件「" + (def.file || def.id)
+            + "」并立即卸载";
+        del.addEventListener("click", ev => {
+          ev.stopPropagation();
+          armConfirm(del, () => pluginDelete(def.id), "确认删除？");
+        });
+        end.appendChild(del);
+      }
+      row.append(k, end);
       box.appendChild(row);
     });
     (d.errors || []).forEach(err => {
@@ -3300,6 +3316,25 @@ async function refreshInstruments() {
     }
   } catch { /* 瞬断 */ }
 }
+
+async function pluginDelete(id) {
+  const j = await post("/plugins/delete", {id});
+  if (j.ok) {
+    toast("插件已删除");
+    refreshInstruments();
+    refreshKbd(true);
+  }
+}
+$("#st-inst-import").addEventListener("click", async () => {
+  const p = await post("/pickdir", {kind: "py"});
+  if (!p.ok || !p.path) return;          // 取消选择：静默
+  const j = await post("/plugins/import", {path: p.path});
+  if (j.ok) {
+    toast("插件已导入并装载");
+    refreshInstruments();
+    refreshKbd(true);
+  }
+});
 
 async function refreshSettings(force) {
   try {

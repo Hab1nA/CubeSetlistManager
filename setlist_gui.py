@@ -158,6 +158,16 @@ def _atomic_write(path, text):
     _ac.atomic_write(path, text, here=_HERE)
 
 
+def _inst_cfg(cfg, manifest):
+    """单台乐器的运行时配置：插件默认值 + config 段 + dev 归一。"""
+    out = dict(manifest["defaults"])
+    sec = cfg.get(manifest["configKey"])
+    if isinstance(sec, dict):
+        out.update(sec)
+    out["dev"] = kbd_auto.norm_dev(out.get("dev"))
+    return out
+
+
 def _migrate_config_aliases(cfg, plugins):
     """旧别名键一次性迁移（如 ax09 段曾有的误写键 ax）：别名是旧版界面
     保存的最近值，覆盖主键后删除别名并尝试落盘（幂等——落盘失败时内存
@@ -582,13 +592,8 @@ class App:
         self._alias_moved = _migrate_config_aliases(cfg, self.plugins)
         self.insts = {}
         for pid, plugin in self.plugins.items():
-            m = plugin.MANIFEST
-            icfg = dict(m["defaults"])
-            sec = cfg.get(m["configKey"])
-            if isinstance(sec, dict):
-                icfg.update(sec)
-            icfg["dev"] = kbd_auto.norm_dev(icfg.get("dev"))
-            self.insts[pid] = kbd_auto.InstRuntime(plugin, icfg)
+            self.insts[pid] = kbd_auto.InstRuntime(
+                plugin, _inst_cfg(cfg, plugin.MANIFEST))
         # 跨线程队列先于踩钉监听器创建：构造期就拉起设备桥（钩子须在 MIDI
         # 口打开前装），桥线程踩踏后立即入队——晚了就是 AttributeError 丢动作
         self.q = queue.Queue()          # 日志/事件
@@ -2966,6 +2971,101 @@ class App:
                                 for rt in self.insts.values()})
         self._apply_ports_kbd(True)
         return None
+
+    def _pickplugin_web(self):
+        """/pickdir kind=py：插件导入的文件选择（仅 .py）。"""
+        try:
+            path = filedialog.askopenfilename(
+                parent=None, title="选择乐器插件文件",
+                filetypes=[("乐器插件 (.py)", "*.py")])
+        except Exception as e:
+            return {"error": _err(e)}
+        return {"path": os.path.normpath(path) if path else ""}
+
+    def _reload_instruments(self):
+        """重扫插件目录并热重建注册表（设置页导入/删除后，主线程）：
+        同名乐器保留配置/已装载槽位/移调记账；移除的乐器停收发器；新乐器
+        按 config 段建默认状态。端口命中快照与编辑缓存一并作废（新琴可能
+        多/少一段）。"""
+        plugins, errors = instruments.load_plugins()
+        routes, route_errs = instruments.build_routes(plugins)
+        cfg = _load_config()
+        old = self.insts
+        for rt in old.values():
+            if rt.switcher is not None:
+                try:
+                    rt.switcher.stop()
+                except Exception:
+                    pass
+        insts = {}
+        for pid, plugin in plugins.items():
+            m = plugin.MANIFEST
+            prev = old.get(pid)
+            if prev is not None:
+                icfg = prev.cfg
+                for k, v in m["defaults"].items():
+                    icfg.setdefault(k, v)   # 插件升级新增的默认键补缺
+                icfg["dev"] = kbd_auto.norm_dev(icfg.get("dev"))
+            else:
+                icfg = _inst_cfg(cfg, m)
+            rt = kbd_auto.InstRuntime(plugin, icfg)
+            if prev is not None:
+                rt.slots = prev.slots
+                rt.shift = prev.shift
+                rt.shift_ack = prev.shift_ack
+                rt.shift_at = prev.shift_at
+            insts[pid] = rt
+        self.plugins = plugins
+        self.insts = insts
+        self._inst_errors = list(errors) + list(route_errs)
+        self._inst_routes = routes
+        self._build_switchers()
+        self._kbd_ports_snap = None
+        self._kbd_song_cache = None
+        self._kbd_cache_gen = {}
+        self._kb_warned, self._pre_warned = set(), set()
+        self.q.put("乐器插件已重新装载：%d 件%s"
+                   % (len(insts),
+                      "，%d 条错误见设置页" % len(self._inst_errors)
+                      if self._inst_errors else ""))
+        return None
+
+    def _plugin_import_web(self, src):
+        """导入插件文件到插件目录并热重载（主线程）。同名不覆盖。"""
+        if not isinstance(src, str) or not src.strip():
+            return "未选择插件文件"
+        p = pathlib.Path(src)
+        if not p.is_file() or p.suffix.lower() != ".py":
+            return "请选择 .py 插件文件"
+        if p.name.startswith("_"):
+            return "插件文件名不能以 _ 开头"
+        d = instruments.user_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / p.name
+            if dst.exists():
+                return "同名插件已存在：请先删除再导入"
+            shutil.copyfile(p, dst)
+        except OSError as e:
+            return "导入插件失败：%s" % e
+        return self._reload_instruments()
+
+    def _plugin_delete_web(self, pid):
+        """删除外部插件文件并热重载；内置插件/目录外文件拒绝。"""
+        rt = self.insts.get(str(pid))
+        if rt is None:
+            return "未知乐器：%s" % pid
+        src = getattr(rt.plugin, "source_path", None)
+        if not src:
+            return "内置插件不可删除"
+        p = pathlib.Path(src)
+        try:
+            if p.resolve().parent != instruments.user_dir().resolve():
+                return "插件不在外部插件目录，拒绝删除"
+            p.unlink()
+        except OSError as e:
+            return "删除插件失败：%s" % e
+        return self._reload_instruments()
 
     def _build_switchers(self):
         """按乐器注册表建/重建各琴发送线程（启动与端口热切换共用）。

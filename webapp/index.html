@@ -457,9 +457,12 @@
           <span class="mr-cell"><span class="v off" id="st-score-last">尚未发送</span></span></div>
         <p class="dim sm-txt">启动音符画在进歌前 N 小节第一拍，走「移动端遥控」的翻谱端口；保存即按当前曲目发一次预载</p>
       </div>
-      <div class="card"><h3>乐器插件<span class="h3-note" id="st-inst-dir"></span></h3>
+      <div class="card"><h3>乐器插件
+        <button id="st-inst-import" class="btn ghost sm"
+          title="选择一个 .py 插件文件导入并立即装载">导入插件</button></h3>
         <div id="st-inst-list"></div>
-        <p class="dim sm-txt">外部乐器放程序同目录的 plugins 文件夹（单文件 .py，参照内置两件的写法），重启程序生效</p>
+        <p class="dim sm-txt" id="st-inst-dir"></p>
+        <p class="dim sm-txt">外部乐器=单文件 .py（参照内置两件的写法）；导入/删除立即生效，装载失败只降级并在上方列出</p>
       </div>
       <div class="page-foot">
         <span class="dim sm-txt">应用后生效：上方全部设置</span>

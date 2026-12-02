@@ -1764,6 +1764,8 @@ class _Handler(BaseHTTPRequestHandler):
                           (self._h_kbd_record, "/kbdrecord"),
                           (self._h_checkpath, "/checkpath"),
                           (self._h_slot_set, "/slotset"),
+                          (self._h_plugin_import, "/plugins/import"),
+                          (self._h_plugin_delete, "/plugins/delete"),
                           (self._h_vjloop, "/vjloop"),
                           (self._h_shift, "/shift")):
                 if path == p:
@@ -2082,10 +2084,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
-        if str(body.get("kind") or "") == "file":
+        kind = str(body.get("kind") or "")
+        if kind == "file":
             fn = getattr(app, "_pickfile_web", None)
             if fn is None:
                 self._json(403, {"error": "当前宿主不支持文件选择"})
+                return
+        elif kind == "py":
+            fn = getattr(app, "_pickplugin_web", None)
+            if fn is None:
+                self._json(403, {"error": "当前宿主不支持插件导入"})
                 return
         else:
             fn = getattr(app, "_pickdir_web", None)
@@ -2093,6 +2101,31 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "当前宿主不支持目录选择"})
                 return
         self._run_on_app(lambda: None, result_fn=fn, timeout=180.0)
+
+    def _h_plugin_import(self, body, ip):
+        """导入乐器插件：把 .py 复制进插件目录并热重载。安装代码=高权
+        动作，仅限本机 loopback（与 /pickdir、/exit 同门）。"""
+        app = self.server.app
+        if not ip.startswith("127."):
+            self._json(403, {"error": "仅限本机操作"})
+            return
+        fn = getattr(app, "_plugin_import_web", None)
+        if fn is None:
+            self._json(403, {"error": "当前宿主不支持插件导入"})
+            return
+        self._run_on_app(lambda: fn(body.get("path")), timeout=30.0)
+
+    def _h_plugin_delete(self, body, ip):
+        """删除外部乐器插件（内置与目录外文件拒绝）：与导入同门。"""
+        app = self.server.app
+        if not ip.startswith("127."):
+            self._json(403, {"error": "仅限本机操作"})
+            return
+        fn = getattr(app, "_plugin_delete_web", None)
+        if fn is None:
+            self._json(403, {"error": "当前宿主不支持插件删除"})
+            return
+        self._run_on_app(lambda: fn(body.get("id")), timeout=30.0)
 
     def _h_pedal_set(self, body, _ip):
         self._run_on_app(lambda: self.server.app._pedal_apply_web(body))

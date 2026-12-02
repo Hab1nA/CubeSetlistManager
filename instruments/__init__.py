@@ -164,13 +164,22 @@ def _builtin_modules():
     return (("juno_ds88", juno_ds88), ("ax09_lucina", ax09_lucina))
 
 
+def _mark(inst, builtin, path=None):
+    """来源标记：前端据此只对外部插件给「删除」；删除只认目录内文件。"""
+    inst.builtin = bool(builtin)
+    if path is not None:
+        inst.source_path = str(path)
+    return inst
+
+
 def load_plugins():
     """装载内置+外部插件 → (plugins: {id: Instrument}, errors: [str])。
     顺序即界面顺序：内置在前，外部按文件名排序。"""
     plugins, errors = {}, []
     mods = []
     try:
-        mods.extend(_builtin_modules())
+        mods.extend((name, mod, True, None)
+                    for name, mod in _builtin_modules())
     except Exception as e:                  # 内置坏=程序缺陷，照常降级
         errors.append("内置插件装载失败：%s" % e)
     d = user_dir()
@@ -185,14 +194,15 @@ def load_plugins():
                 # 插件里的 dataclass/typing 取 __module__ 依赖登记
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
-                mods.append((fp.name, mod))
+                mods.append((fp.name, mod, False, fp))
             except Exception as e:
                 errors.append("%s 装载失败：%s: %s"
                               % (fp.name, type(e).__name__, e))
-    for src, mod in mods:
+    for src, mod, builtin, path in mods:
         inst = _load_one(src, mod, errors)
         if inst is None:
             continue
+        _mark(inst, builtin, path)
         pid = inst.MANIFEST["id"]
         if pid in plugins:
             errors.append("%s：id %s 与已装载插件重复，已跳过" % (src, pid))
@@ -272,6 +282,9 @@ def public_defs(plugins):
         out.append({
             "id": pid,
             "name": str(m.get("name") or pid),
+            "source": "builtin" if getattr(p, "builtin", True) else "file",
+            "file": (pathlib.Path(getattr(p, "source_path", "")).name
+                     if getattr(p, "source_path", "") else None),
             "ports": {"in": bool(ports.get("in", True)),
                       "out": bool(ports.get("out", True))},
             "slots": [m["slots"]["from"], m["slots"]["to"]],

@@ -126,6 +126,10 @@ try:
         " && document.querySelectorAll('#inst-shift-cols .shift-col').length"
         "===%d && document.querySelectorAll('#inst-counts span').length===%d"
         % (expect, expect, expect))
+    checks["inst-settings"] = js(
+        "document.querySelector('.b-settings').click();"
+        "return document.querySelectorAll('#st-inst-list .kv').length===%d"
+        " && !!document.getElementById('st-inst-import')" % expect)
     checks["errs"] = js("return window.__errs||[]")
     ws.close()
     bad = [k for k, v in checks.items()

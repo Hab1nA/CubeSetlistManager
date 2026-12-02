@@ -124,7 +124,7 @@ input:focus-visible, select:focus-visible {
   align-items: flex-start; gap: var(--s2); }   /* 高控件顶对齐：标题文字顶=16 */
 .card h3 .h3-note { margin-left: auto; margin-top: 3px; font-size: var(--f-xs);
   font-weight: 400; color: var(--dim); }
-.card h3 .tgl { margin-left: auto; }
+.card h3 .tgl, .card h3 .btn { margin-left: auto; }
 .card h3 .h3-note + .tgl, .card h3 .tgl + .h3-note { margin-left: 0; }
 .lbl { font-size: var(--f-xs); letter-spacing: .14em; color: var(--dim); }
 .badge { font-size: var(--f-xs); color: var(--dim); background: var(--sur-2);
@@ -579,6 +579,9 @@ input.invalid { border-color: var(--err) !important; }
   white-space: nowrap; }   /* 长值省略：值当前均为有界短文案，防将来顶破卡 */
 .kv .v.on { color: var(--ok); }
 .kv .v.off { color: var(--dim); }
+/* 插件清单行：右端组（音域说明 + 删除钮）靠右，与 .kv 两端布局衔接 */
+.inst-row-end { display: flex; align-items: center; gap: var(--s2);
+  margin-left: auto; }
 .kv .v.warn { color: var(--warn); }
 .mr-cell { display: flex; align-items: center; gap: 8px; }
 .mr-banner { display: flex; justify-content: space-between; align-items: center;

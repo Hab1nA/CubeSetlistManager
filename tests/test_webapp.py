@@ -18,6 +18,7 @@ import obs_ctrl
 import pedal
 import setlist_gui as sg
 import web_remote
+import _inst_helpers as _inst
 from instruments import ax09_lucina as ax_p
 from instruments import juno_ds88 as juno_p
 
@@ -1026,6 +1027,91 @@ def test_kbd_web_song_slots_and_validation(tmp_path):
     assert sg.App._slots_save_web(fake, "juno", {}) is None
     # 未知乐器 id：明确报错（外部插件被删后的陈旧前端）
     assert sg.App._slots_save_web(fake, "ghost", {}) == "未知乐器：ghost"
+
+
+class _DemoPlugin(kbd_auto.InstrumentBase):
+    MANIFEST = {"id": "demo", "name": "Demo", "configKey": "demo",
+                "slotKey": "demo",
+                "defaults": {"inHint": "D", "outHint": "D"},
+                "slots": {"from": 100, "to": 101}}
+
+    def switch_msgs(self, slot, cfg):
+        return []
+
+    def shift_msgs(self, total, cfg):
+        return []
+
+
+def test_reload_instruments_preserves_state(monkeypatch):
+    """热重载：同名乐器保留配置/槽位/移调记账，移除的乐器停收发器，
+    新增按 config 段建默认；端口快照与编辑缓存作废。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    juno_rt.switcher = _inst.FakeSwitcher()
+    ax_rt.switcher = _inst.FakeSwitcher()
+    juno_rt.slots = {72: {"pc": 1}}
+    juno_rt.shift, juno_rt.shift_ack = 3, 3
+    ax_rt.slots = {84: {"pc": 2}}
+    old_juno_sw, old_ax_sw = juno_rt.switcher, ax_rt.switcher
+    calls = []
+    app = types.SimpleNamespace(
+        insts={"juno": juno_rt, "ax": ax_rt}, q=_Q(),
+        _inst_errors=[], _inst_routes={},
+        _kbd_ports_snap=(1, 2, 3), _kbd_song_cache={"A": {}},
+        _kbd_cache_gen={"A": 1}, _kb_warned={1}, _pre_warned={2},
+        _build_switchers=lambda: calls.append("sw"))
+    monkeypatch.setattr(sg.instruments, "load_plugins",
+                        lambda: ({"juno": juno_p.Instrument(),
+                                  "demo": _DemoPlugin()}, ["warn"]))
+    monkeypatch.setattr(sg, "_load_config",
+                        lambda: {"demo": {"inHint": "D2"}})
+    assert sg.App._reload_instruments(app) is None
+    assert set(app.insts) == {"juno", "demo"}
+    assert app.insts["juno"].slots == {72: {"pc": 1}}       # 槽位保留
+    assert app.insts["juno"].shift == 3                     # 移调记账保留
+    assert app.insts["demo"].cfg["inHint"] == "D2"          # 新琴读 config 段
+    assert old_juno_sw.stopped and old_ax_sw.stopped        # 旧线程全停
+    assert calls == ["sw"] and app._inst_errors == ["warn"]
+    assert app._kbd_ports_snap is None and app._kbd_song_cache is None
+    assert app._kbd_cache_gen == {} and app._kb_warned == set()
+
+
+def test_plugin_import_and_delete(tmp_path, monkeypatch):
+    """导入/删除插件文件：.py 校验、同名不覆盖、删除仅限外部目录内文件。"""
+    pdir = tmp_path / "plugins"
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    reloads = []
+    app = types.SimpleNamespace()
+    app._reload_instruments = lambda: reloads.append(1)
+    src = tmp_path / "demo_synth.py"
+    src.write_text("x = 1", encoding="utf-8")
+    assert sg.App._plugin_import_web(app, str(src)) is None
+    assert (pdir / "demo_synth.py").read_text(encoding="utf-8") == "x = 1"
+    assert reloads == [1]
+    assert "同名" in sg.App._plugin_import_web(app, str(src))   # 不覆盖
+    txt = tmp_path / "note.txt"
+    txt.write_text("x", encoding="utf-8")
+    assert ".py" in sg.App._plugin_import_web(app, str(txt))
+    hid = tmp_path / "_hidden.py"
+    hid.write_text("x", encoding="utf-8")
+    assert "_" in sg.App._plugin_import_web(app, str(hid))
+    assert "未选择" in sg.App._plugin_import_web(app, "")
+    # 删除：内置拒绝 / 目录外拒绝 / 目录内删除并重载
+    outside = tmp_path / "outside.py"
+    outside.write_text("x", encoding="utf-8")
+    app.insts = {
+        "juno": types.SimpleNamespace(plugin=juno_p.Instrument()),
+        "out": types.SimpleNamespace(
+            plugin=types.SimpleNamespace(source_path=str(outside))),
+        "demo": types.SimpleNamespace(
+            plugin=types.SimpleNamespace(source_path=str(pdir / "demo_synth.py"))),
+    }
+    assert sg.App._plugin_delete_web(app, "juno") == "内置插件不可删除"
+    assert "未知乐器" in sg.App._plugin_delete_web(app, "ghost")
+    assert "拒绝删除" in sg.App._plugin_delete_web(app, "out")
+    assert outside.exists()
+    assert sg.App._plugin_delete_web(app, "demo") is None
+    assert not (pdir / "demo_synth.py").exists()
+    assert reloads == [1, 1]
 
 
 def test_config_alias_migration(monkeypatch):
