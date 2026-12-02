@@ -132,7 +132,11 @@ try:
         "if(document.getElementById('inst-plugin-card')===null)return false;"
         "const n=document.querySelectorAll('#inst-cards .inst-card').length;"
         "const d=document.querySelectorAll('#inst-cards .inst-del').length;"
-        "return n===%d && d===%d && !!document.getElementById('inst-import')"
+        "const tops=[...document.querySelectorAll('#inst-cards .inst-card')]"
+        ".map(c=>Math.round(c.getBoundingClientRect().top));"
+        "const same=tops.every(t=>t===tops[0]);"
+        "return n===%d && d===%d && same"
+        " && !!document.getElementById('inst-import')"
         % (expect, expect))
     # 打包版导入/删除热重载：临时 .py → 导入后 defs+1 → 删除后回原数
     smoke_src = pathlib.Path(tempfile.gettempdir()) / (

@@ -785,7 +785,7 @@ input.invalid { border-color: var(--err) !important; }
 
 /* ---- VJ / 设置页 ---- */
 .card + .card { margin-top: 14px; }
-.cards2 .card, .stat-cards .card, .pedal-grid .card { margin: 0; }
+.cards2 .card, .stat-cards .card, .pedal-grid .card, .inst-cards .card { margin: 0; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr;
   gap: var(--s3) var(--s4); }
 .kv .v.err { color: var(--err); }
