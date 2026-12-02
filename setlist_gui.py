@@ -165,7 +165,15 @@ def _migrate_config_aliases(cfg, plugins):
     moved = []
     for plugin in plugins.values():
         m = plugin.MANIFEST
-        for alias in m.get("configAliases") or ():
+        aliases = m.get("configAliases") or ()
+        # 删除式迁移的二次防线：装载期已校验，这里再挡坏形状/保留段/
+        # 自删，任何一条不合法就跳过该别名（绝不动用户配置）
+        if isinstance(aliases, str) or not isinstance(
+                aliases, (list, tuple, set, frozenset)):
+            continue
+        for alias in aliases:
+            if not isinstance(alias, str) or not alias                     or alias == m["configKey"]                     or alias in instruments._RESERVED_CONFIG:
+                continue
             sec = cfg.get(alias)
             if not isinstance(sec, dict):
                 continue
@@ -513,8 +521,8 @@ def _score_payload(app):
             "token": str(cfg.get("token") or ""),
             "note": ss.note if ss is not None else d["note"],
             "bars": ss.bars if ss is not None else d["bars"],
-            # 启动音符撞号集（翻页命令 + 各插件槽位音符）：前端标红同源，
-            # 不再硬编码 48/49+72-81
+            # 启动音符撞号集=翻谱口消费集（翻页命令 + 设备槽位 72-81）：
+            # 前端标红与后端校验同源
             "reserved": sorted(getattr(ss, "reserved", None)
                                or score_server.TURN_NOTES),
             "last": getattr(ss, "last", None)}
@@ -635,10 +643,8 @@ class App:
         self.web = None
         self._web_snap = {}     # /state 快照（_tick_banner 每 400ms 重建）
         # 谱面服务器（scoreServer 段）：启动音符经翻谱信号口到达，见 score_server.py
-        # 乐器槽位音符（按插件路由表）在 apply 之前并入保留集，cue 撞号拒启用
         self.score_server = score_server.ScoreServer(
-            cfg.get("scoreServer"), self.q.put,
-            reserved=frozenset(self._inst_routes["slot_note"]))
+            cfg.get("scoreServer"), self.q.put)
         pl = _load_playlist(daw=self.daw)
         self._pl_discarded = bool(pl.get("discarded"))   # 丢弃态：探测不落盘
         self.pl_keys = pl["playlist"]   # 播放列表（用户编排，持久化）

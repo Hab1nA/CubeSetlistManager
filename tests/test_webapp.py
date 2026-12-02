@@ -1047,6 +1047,20 @@ def test_config_alias_migration(monkeypatch):
     assert saved == {}
 
 
+def test_alias_migration_defensive(monkeypatch):
+    """迁移函数自身的二次防线：即使坏 manifest 绕过装载校验（类型坏/
+    保留段/自删别名），也绝不动或删用户配置。"""
+    class _P:
+        MANIFEST = {"configKey": "p",
+                    "configAliases": ("webRemote", "p", 7)}
+
+    cfg = {"webRemote": {"enabled": True}, "p": {"inHint": "X"}}
+    monkeypatch.setattr(sg, "_save_config",
+                        lambda c: (_ for _ in ()).throw(AssertionError("不应写盘")))
+    assert sg._migrate_config_aliases(cfg, {"p": _P()}) == []
+    assert cfg == {"webRemote": {"enabled": True}, "p": {"inHint": "X"}}
+
+
 def test_kbd_apply_web_persists_config_key():
     """端口保存：按 insts 字典写入各插件 cfg，落盘键=插件 configKey
     （ax09 而非历史误写键 ax）；旧扁平键兼容热同步窗口。"""
@@ -1579,13 +1593,13 @@ def test_settings_partial_payload_no_wipe(monkeypatch):
 
 
 def test_score_payload_reserved_from_runtime(monkeypatch):
-    """设置页载荷带启动音符撞号集（前端标红同源，随乐器插件变化）。"""
+    """设置页载荷带启动音符撞号集（前端标红与后端校验同源）。"""
     monkeypatch.setattr(sg, "_load_config", lambda: {"scoreServer": {}})
     ss = types.SimpleNamespace(note=50, bars=2, last=None,
-                               reserved={48, 49} | set(range(72, 90)))
+                               reserved={48, 49} | set(range(72, 82)))
     out = sg._score_payload(types.SimpleNamespace(score_server=ss))
     assert out["note"] == 50 and 50 not in out["reserved"]
-    assert 84 in out["reserved"] and 72 in out["reserved"]
+    assert 72 in out["reserved"] and 84 not in out["reserved"]
 
 
 def test_settings_score_roundtrip(monkeypatch):
@@ -1604,9 +1618,9 @@ def test_settings_score_roundtrip(monkeypatch):
         ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
         pl_keys=[], web_cfg=dict(web_remote.DEFAULT_WEB_REMOTE),
         _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
-        # 保留集=翻页命令 + 各乐器槽位音符（App 启动时按插件路由装配）
+        # 保留集=翻谱口消费者（翻页命令 + 设备槽位 72-81）
         score_server=types.SimpleNamespace(
-            reserved={48, 49} | set(range(72, 90))),
+            reserved={48, 49} | set(range(72, 82))),
         _apply_ports=lambda: calls.append("ports"),
         _apply_web=lambda: calls.append("web"),
         _apply_score=lambda: calls.append("score"),
@@ -1623,10 +1637,6 @@ def test_settings_score_roundtrip(monkeypatch):
         "enabled": True, "url": "http://h:1", "note": 49, "bars": 2}})
     assert err and "冲突" in err
     assert calls == []
-    # 乐器槽位音符（AX 84-89）同样算撞号（动态保留集，不再硬编码 72-81）
-    err = sg.App._settings_apply_web(fake, {"score": {
-        "enabled": True, "url": "http://h:1", "note": 84, "bars": 2}})
-    assert err and "冲突" in err and calls == []
     # 合法：整段落盘 + 热应用
     assert sg.App._settings_apply_web(fake, {"score": {
         "enabled": True, "url": " http://192.168.1.20:8765 ",
@@ -1659,9 +1669,9 @@ def test_rejected_score_save_leaves_web_cfg_untouched(monkeypatch):
         ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
         pl_keys=[], web_cfg=dict(before),
         _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
-        # 保留集=翻页命令 + 各乐器槽位音符（App 启动时按插件路由装配）
+        # 保留集=翻谱口消费者（翻页命令 + 设备槽位 72-81）
         score_server=types.SimpleNamespace(
-            reserved={48, 49} | set(range(72, 90))),
+            reserved={48, 49} | set(range(72, 82))),
         _apply_ports=lambda: calls.append("ports"),
         _apply_web=lambda: calls.append("web"),
         _apply_score=lambda: calls.append("score"),

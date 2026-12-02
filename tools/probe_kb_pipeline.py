@@ -59,13 +59,13 @@ def main():
     # AX-09 全局移调键：F2(53)=降1半音、F#2(54)=升1半音，连按累加；
     # 断言用 app._kb_last 属性（发送线程直接写）：不与主线程抢日志队列
     def wait_last(tag):
-        return wait(lambda: tag in app._kb_last[0], 10, "%s 结果" % tag)
+        return wait(lambda: tag in app._kb_last, 10, "%s 结果" % tag)
 
     mb.send_note(hits[0][0], 53)        # ax_shift=-1 → 弯音钉位
     if not wait_last("AX-09 全局移调 -1"):
         OK = False
     mb.send_note(hits[0][0], 54)        # 连按累加回 0 → 弯音回中
-    if not wait_last("AX-09 全局移调 +0"):
+    if not wait_last("AX-09 移调归零"):
         OK = False
     mb.send_note(hits[0][0], 55)        # 降1八度 → 钳位边界路径
     if not wait_last("AX-09 全局移调 -12"):

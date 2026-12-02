@@ -196,6 +196,40 @@ CROSS = GOOD.replace(
 CROSS = CROSS.replace('"cc": 20', '"cc": 18')  # 移调 CC18 撞 JUNO 预载
 
 
+def _with_alias(alias_lit):
+    return GOOD.replace(
+        '"slotKey": "demo",',
+        '"slotKey": "demo",' + chr(10)
+        + '    "configAliases": ' + alias_lit + ',')
+
+
+ALIAS_RESERVED = _with_alias('("webRemote",)').replace(
+    '"id": "demo"', '"id": "aliasres"')
+ALIAS_SELF = _with_alias('("demo",)').replace(
+    '"id": "demo"', '"id": "aliasself"')
+ALIAS_BAD = _with_alias("5").replace(
+    '"id": "demo"', '"id": "aliasbad"')
+CFG_AX = GOOD.replace('"configKey": "demo"', '"configKey": "ax"').replace(
+    '"id": "demo"', '"id": "cfgax"')
+PRELOAD_EQ_CC = GOOD.replace('"preload": {"cc": 21}',
+                             '"preload": {"cc": 20}').replace(
+    '"id": "demo"', '"id": "preloadclash"')
+
+
+def test_alias_declaration_guarded(tmp_path, monkeypatch):
+    """configAliases 参与删除式迁移：保留段别名/自删别名/坏类型/
+    占用他插件命名空间（内置 AX 的别名 ax）全部拒装。"""
+    plugins, errors = _load_with(
+        tmp_path, monkeypatch, aliasres=ALIAS_RESERVED,
+        aliasself=ALIAS_SELF, aliasbad=ALIAS_BAD, cfgax=CFG_AX,
+        preloadclash=PRELOAD_EQ_CC)
+    assert list(plugins) == ["juno", "ax"]
+    joined = chr(10).join(errors)
+    for f in ("aliasres.py", "aliasself.py", "aliasbad.py", "cfgax.py",
+              "preloadclash.py"):
+        assert f in joined, f
+
+
 def test_cross_table_collisions_reported(tmp_path, monkeypatch):
     """同一音符既是移调键又是槽位键 / 同一 CC 既是移调又是预载：
     派发优先级固定但必须逐条报错（否则设置页零提示）。"""

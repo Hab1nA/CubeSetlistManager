@@ -3051,7 +3051,7 @@ function stDirty() {
   $("#st-dirty").hidden = !dirty;
   $("#st-save").disabled = dirty && !bad ? false : true;
   $("#st-save").title = badPort ? "端口须为 1-65535 的整数"
-      : badNote ? "启动音符须为 0-127 且避开翻谱与乐器槽位占用的音符"
+      : badNote ? "启动音符须为 0-127 且避开翻谱占用的音符"
       : badBars ? "预备小节须为 0-8 的整数" : "";
 }
 // ---- 底座切换：两底座各自记忆工程库/程序路径（后端 dawSettings 按底座
@@ -3403,7 +3403,7 @@ async function saveSettings() {
     return false;
   }
   if (scoreOn() && !scoreNoteOk()) {
-    toast("启动音符须为 0-127 且避开翻谱与乐器槽位占用的音符", "err");
+    toast("启动音符须为 0-127 且避开翻谱占用的音符", "err");
     return false;
   }
   if (scoreOn() && !scoreBarsOk()) {

@@ -38,6 +38,7 @@ _RESERVED_CONFIG = frozenset((
     "daw", "dawSettings", "pedal", "webRemote", "obs", "scoreServer",
     "topMost", "exitCloseApps", "launchAppsOnStart",
     "vjPortHint", "kbPortHint", "clockPortHint", "mrPortHint",
+    "cubase", "studioone",        # daw_settings 兼容读取的旧顶层段
 ))
 # keyboard_automation.json 的容器键：插件 slotKey 不得占用
 _RESERVED_SLOT = frozenset(("pointSlots", "updated"))
@@ -65,6 +66,20 @@ def _check_manifest(m):
         raise ValueError("configKey %s 是程序保留段" % m["configKey"])
     if m["slotKey"] in _RESERVED_SLOT:
         raise ValueError("slotKey %s 是槽位文件保留键" % m["slotKey"])
+    # 别名参与「删除式迁移」（启动时并入主键并删键），必须同受信任边界
+    # 约束：类型合法、不占保留段、不等于自身主键（避免自删）或他键
+    aliases = m.get("configAliases")
+    if aliases is not None:
+        if isinstance(aliases, str) or not isinstance(
+                aliases, (list, tuple, set, frozenset)):
+            raise ValueError("configAliases 须为字符串列表")
+        for a in aliases:
+            if not isinstance(a, str) or not a.strip():
+                raise ValueError("configAliases 项须为非空字符串")
+            if a in _RESERVED_CONFIG:
+                raise ValueError("configAliases 占用保留段 %s" % a)
+            if a == m["configKey"]:
+                raise ValueError("configAliases 不得等于 configKey")
     d = m.get("defaults")
     if not isinstance(d, dict):
         raise ValueError("defaults 须为 dict")
@@ -183,11 +198,17 @@ def load_plugins():
             errors.append("%s：id %s 与已装载插件重复，已跳过" % (src, pid))
             continue
         m = inst.MANIFEST
-        # configKey/slotKey 跨插件唯一：撞键会让保存互相覆盖（configKey
-        # 字典折叠只落最后一个；slotKey 会覆盖对方槽位段）
-        clash = next((q for q in plugins.values()
-                      if q.MANIFEST["configKey"] == m["configKey"]
-                      or q.MANIFEST["slotKey"] == m["slotKey"]), None)
+        # 配置键命名空间跨插件唯一：configKey/别名/slotKey 任一撞键都会让
+        # 保存或别名迁移互相覆盖（configKey 字典折叠只落最后一个；slotKey
+        # 覆盖对方槽位段；别名迁移会把对方段删掉）
+        mine = {m["configKey"]} | set(m.get("configAliases") or ())
+        clash = None
+        for q in plugins.values():
+            qm = q.MANIFEST
+            qkeys = {qm["configKey"]} | set(qm.get("configAliases") or ())
+            if mine & qkeys or qm["slotKey"] == m["slotKey"]:
+                clash = q
+                break
         if clash is not None:
             errors.append("%s：configKey/slotKey 与插件 %s 冲突，已跳过"
                           % (src, clash.MANIFEST["id"]))

@@ -157,20 +157,15 @@ def test_bad_config_never_breaks_startup():
     assert s.bars == 8                       # 钳位
 
 
-def test_reserved_extends_before_apply():
-    """乐器槽位音符在 apply 之前并入保留集：扩展后的撞号配置启动即拒
-    （否则升级后已启用配置会继续抢音）。移调键不占翻谱口，不并入。"""
+def test_instrument_tone_slots_do_not_occupy_score_port():
+    """乐器音色槽位（含 AX 84-89）只在 Keyboard Automation 口，不占翻谱口：
+    保留集=翻谱口消费者（48/49 + 72-81），cue 仍可自由使用 50/84/89。"""
     logs = queue.Queue()
-    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 84},
-                       logs.put, reserved=frozenset(range(84, 90)))
-    assert not s.active and not s.enabled
-    assert "冲突" in logs.get_nowait()
-    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 50},
-                       logs.put, reserved=frozenset(range(84, 90)))
-    assert s.active                         # 默认 D2 与槽位音区不相撞
-    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 48},
-                       logs.put, reserved=frozenset(range(84, 90)))
-    assert not s.enabled                    # 基础翻页命令仍在保留集
+    for free in (50, 84, 89):
+        s = ss.ScoreServer({"enabled": True, "url": "http://h:1",
+                            "note": free}, logs.put)
+        assert s.active, free
+    assert ss.ScoreServer({"enabled": False}, logs.put).reserved         == set(ss.TURN_NOTES)
 
 
 def test_note_conflict_refused():
