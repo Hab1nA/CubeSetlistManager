@@ -16,7 +16,7 @@
   "dawSettings": {
     "cubase": {
       "dawExe": "C:\\Program Files\\Steinberg\\Cubase 15\\Cubase15.exe",
-      "projectsRoot": "C:\\Users\\你\\Documents\\Cubase Projects"
+      "projectsRoot": "C:\\Users\\XKZ\\Documents\\Cubase Projects"
     },
     "studioone": {
       "dawExe": "C:\\Program Files\\PreSonus\\Studio One 7\\Studio One.exe",
@@ -29,13 +29,15 @@
     "dev": 0,
     "patchCh": 1,
     "perfCh": 16,
-    "deviceId": 16
+    "deviceId": 16,
+    "inDev": 0
   },
   "ax09": {
     "inHint": "AX-09",
     "outHint": "AX-09",
     "ch": 1,
-    "dev": 0
+    "dev": 0,
+    "inDev": 0
   },
   "pedal": {
     "deviceHint": "",
@@ -43,21 +45,21 @@
     "hidBindings": {},
     "hidDeviceHint": "",
     "intercept": true,
-    "remoteEnabled": false,
     "gestures": {},
     "doubleWindow": 0.35,
-    "longPress": 0.35
+    "longPress": 0.7,
+    "remoteEnabled": false
   },
   "webRemote": {
     "enabled": false,
-    "mode": "hotspot",
+    "mode": "lan",
     "ip": "",
     "serverPort": 8765,
+    "appPort": 8767,
     "taskerPort": 8766,
-    "midiIn": "",
+    "midiIn": "Score Automation",
     "turnSilenceMs": 50,
     "devices": [],
-    "appPort": 8767,
     "authToken": "",
     "hosts": []
   },
@@ -70,9 +72,9 @@
   },
   "topMost": true,
   "exitCloseApps": false,
-  "launchAppsOnStart": true,
-  "vjPortHint": "loopMIDI Port",
+  "launchAppsOnStart": false,
+  "vjPortHint": "VJ Automation",
   "kbPortHint": "Keyboard Automation",
-  "clockPortHint": "loopMIDI Port",
+  "clockPortHint": "VJ Automation",
   "mrPortHint": "CubeSetlist Remote"
 }

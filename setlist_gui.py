@@ -181,8 +181,14 @@ def _migrate_config_aliases(cfg, plugins):
         if isinstance(aliases, str) or not isinstance(
                 aliases, (list, tuple, set, frozenset)):
             continue
-        for alias in aliases:
-            if not isinstance(alias, str) or not alias                     or alias == m["configKey"]                     or alias in instruments._RESERVED_CONFIG:
+        # set/frozenset 别名没有声明顺序：排序后再合并，避免多旧键同时
+        # 存在时最终值随进程哈希随机漂移
+        ordered = sorted(aliases, key=str) if isinstance(
+            aliases, (set, frozenset)) else aliases
+        for alias in ordered:
+            if (not isinstance(alias, str) or not alias
+                    or alias == m["configKey"]
+                    or alias in instruments._RESERVED_CONFIG):
                 continue
             sec = cfg.get(alias)
             if not isinstance(sec, dict):
@@ -582,12 +588,20 @@ class App:
         # MIDI Remote 直控口名：空=用默认口名（与其它 hint 空=停用不同：
         # 直控无需配置即启用，口缺=动作失败报错）
         self.mr_hint = str(cfg.get("mrPortHint") or "")
-        # 乐器插件注册表（内置两件 + <程序目录>/plugins 外部插件）：
+        # 乐器插件注册表（随包与用户导入同为 <程序目录>/plugins 下的插件文件）：
         # 一切乐器专属知识在插件文件里，App 只持运行时状态。装载/声明
-        # 冲突只降级记错（设置页可见），不炸启动。
+        # 冲突只降级记错（乐器页可见），不炸启动。
         self.plugins, self._inst_errors = instruments.load_plugins()
+        # 撞号优先级仍按 MANIFEST.order 的确定性序（与界面顺序解耦）
         self._inst_routes, _route_errs = instruments.build_routes(self.plugins)
         self._inst_errors = self._inst_errors + _route_errs
+        # 界面/运行时顺序=用户导入顺序（config.instrumentOrder）；未记录
+        # 的随包/手工插件按装载器确定性序补末尾。所有 UI 都读这个 dict 序。
+        _ord = cfg.get("instrumentOrder")
+        self._inst_order = ([x for x in _ord if isinstance(x, str)]
+                            if isinstance(_ord, list) else [])
+        self.plugins, self._inst_order = instruments.order_by_import(
+            self.plugins, self._inst_order)
         # 旧别名键（ax）一次性并入主键并落盘，之后只认 configKey
         self._alias_moved = _migrate_config_aliases(cfg, self.plugins)
         self.insts = {}
@@ -1368,9 +1382,11 @@ class App:
         移调（或断电复位失败）后，段首 CC16=64 永远发不出去，琴停在旧
         移调而界面显示原调（静默错音）"""
         rt = self.insts.get(key)
-        if rt is None or not (rt.manifest.get("shift") or {}).get("cc"):
+        if rt is None:
             return None
-        sh = rt.manifest["shift"]
+        sh = rt.manifest.get("shift") or {}
+        if sh.get("cc") is None:    # CC0 是合法控制器，不能按 falsy 判未声明
+            return None
         limit = sh.get("limit") or 0
         with _SHIFT_LOCK:
             cur = rt.shift
@@ -2961,6 +2977,9 @@ class App:
         落盘一律写插件声明的 configKey（旧版误写 ax 键的 bug 一并根治）。"""
         body = p.get("insts")
         body = body if isinstance(body, dict) else {}
+        unknown = [str(pid) for pid in body if pid not in self.insts]
+        if unknown:     # 热删后的陈旧客户端：报错胜过静默丢弃并回 200
+            return "未知乐器：%s" % "、".join(unknown)
         for pid, rt in self.insts.items():
             f = body.get(pid)
             if not isinstance(f, dict):
@@ -2998,7 +3017,10 @@ class App:
         旧线程等收尾再放行（在途 SysEx/BLE 最长数秒），避免新旧并发写同一
         输出口。换引用在 _load_lock 内并抬装载代际：在途装载不会落到旧琴。"""
         plugins, errors = instruments.load_plugins()
+        # 先按 MANIFEST 序建路由（撞号优先级），再按导入顺序重排展示/运行时
         routes, route_errs = instruments.build_routes(plugins)
+        plugins, self._inst_order = instruments.order_by_import(
+            plugins, getattr(self, "_inst_order", []))
         cfg = _load_config()
         old = self.insts
         insts = {}
@@ -3018,6 +3040,15 @@ class App:
                 rt.shift = prev.shift
                 rt.shift_ack = prev.shift_ack
                 rt.shift_at = prev.shift_at
+            else:
+                # 热导入的新件必须接上当前曲已有映射：否则 live 槽位为空，
+                # 前端以空快照录一个槽会整段覆盖盘上旧映射（数据破坏）。
+                cur = getattr(self, "cur_song_path", None)
+                if cur:
+                    rt.slots = kbd_auto.load_slots(
+                        cur, m["slotKey"],
+                        point_id=getattr(self, "cur_point_id", None),
+                        legacy=m.get("legacyNotes") or frozenset())
             try:    # 先建好再换引用：换完即时可发，无「收发器未就绪」空窗
                 rt.switcher = kbd_auto.ToneSwitcher(
                     rt.plugin, rt.cfg, self.q.put,
@@ -3038,6 +3069,9 @@ class App:
             self._load_gen = getattr(self, "_load_gen", 0) + 1
             self._kbd_cache_gen = {}
         self._inst_errors = list(errors) + list(route_errs)
+        persist = getattr(self, "_persist_config", None)
+        if persist is not None:     # 导入序列跨重启保持（测试桩可缺）
+            persist(instrumentOrder=list(self._inst_order))
         self._kbd_ports_snap = None
         self._kbd_song_cache = None
         self._kb_warned, self._pre_warned = set(), set()
@@ -3059,6 +3093,11 @@ class App:
             return "插件文件名不能以 _ 开头"
         d = instruments.user_dir()
         dst = d / p.name
+        # 导入前快照：导入绝不允许顶替/挤走已装载插件（同 id 文件名排序
+        # 可能让新文件抢到装载位、把原文件记成「重复」；configKey/slotKey
+        # 撞键同理）。只看新文件名的装载错误会漏掉这两种胜者情形。
+        before = {pid: instruments.file_of(pid)
+                  for pid in getattr(self, "plugins", {})}
         try:
             d.mkdir(parents=True, exist_ok=True)
             # 符号链接（含悬空）一律拒绝：exists/copyfile 都跟随链接，会
@@ -3078,18 +3117,26 @@ class App:
                 pass
             return "导入插件失败：%s" % e
         self._reload_instruments()
+        after = {pid: instruments.file_of(pid) for pid in self.plugins}
+        loaded = any(v and pathlib.Path(v).resolve() == dst.resolve()
+                     for v in after.values())
+        moved = [pid for pid, v in before.items()
+                 if pid in after and after[pid] != v]
+        lost = set(before) - set(after)
         bad = [e for e in self._inst_errors if dst.name in e]
-        if bad:
+        if not loaded or moved or lost:
             try:
                 dst.unlink()
             except OSError:
                 pass
             self._reload_instruments()
-            return "插件未装载：%s" % bad[0]
+            if bad:
+                return "插件未装载：%s" % bad[0]
+            return "插件未装载：id/configKey/slotKey 与已装载插件冲突"
         return None
 
     def _plugin_delete_web(self, pid):
-        """删除外部插件文件并热重载；内置插件/目录外文件拒绝。"""
+        """删除插件文件并热重载；仅允许插件目录内文件（目录外拒绝）。"""
         rt = self.insts.get(str(pid))
         if rt is None:
             return "未知乐器：%s" % pid
@@ -3099,11 +3146,14 @@ class App:
         p = pathlib.Path(src)
         try:
             if p.resolve().parent != instruments.user_dir().resolve():
-                return "插件不在外部插件目录，拒绝删除"
+                return "插件不在插件目录，拒绝删除"
             p.unlink()
         except OSError as e:
             return "删除插件失败：%s" % e
-        return self._reload_instruments()
+        self._reload_instruments()
+        if str(pid) in self.insts:   # 同名 id 的另一文件顶上：不能说「已删除」
+            return "已删除当前文件，但同名 id 的其它插件文件仍占用该乐器"
+        return None
 
     def _build_switchers(self, wait=False):
         """按乐器注册表建/重建各琴发送线程（启动与端口热切换共用）。

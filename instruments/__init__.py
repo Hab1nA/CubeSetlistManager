@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """乐器插件注册表。
 
-一个乐器插件 = 一个 .py 文件：模块级 MANIFEST（声明式描述，驱动前端界面与
-触发路由）+ Instrument 类（继承 kbd_auto.InstrumentBase，实现 MIDI 协议）。
+一个乐器插件 = 一个 .py 文件：MANIFEST（模块级常量，Instrument.MANIFEST
+引用；声明式描述驱动前端界面与触发路由）+ Instrument 类（继承
+kbd_auto.InstrumentBase，实现 MIDI 协议）。
 
 所有乐器（含随程序分发的 JUNO/AX）都是同一目录下的插件文件，没有内置/
 外部之分：源码版扫描仓库根 `plugins/`，打包版扫描 exe 同级 `plugins/`
@@ -37,6 +38,7 @@ _RESERVED_CONFIG = frozenset((
     "daw", "dawSettings", "pedal", "webRemote", "obs", "scoreServer",
     "topMost", "exitCloseApps", "launchAppsOnStart",
     "vjPortHint", "kbPortHint", "clockPortHint", "mrPortHint",
+    "instrumentOrder",            # 乐器页导入顺序（插件注册表状态）
     "cubase", "studioone",        # daw_settings 兼容读取的旧顶层段
 ))
 # keyboard_automation.json 的容器键：插件 slotKey 不得占用
@@ -165,19 +167,26 @@ def _check_manifest(m):
 
 
 def _load_one(src, mod, errors):
+    # 插件构造/MANIFEST 属性也是不可信代码：SystemExit 不得冲出装载器
+    # （否则启动线程直接死亡、程序起不来；导入端点也来不及回滚文件）
     try:
         inst = mod.Instrument()
-    except Exception as e:
-        errors.append("%s：无可用 Instrument 类（%s）" % (src, e))
+    except (Exception, SystemExit) as e:
+        errors.append("%s：无可用 Instrument 类（%s: %s）"
+                      % (src, type(e).__name__, e))
         return None
-    m = getattr(inst, "MANIFEST", None)
     try:
+        m = getattr(inst, "MANIFEST", None)
         _check_manifest(m)
         for attr in ("switch_msgs_for", "describe", "shift_msgs"):
             if not callable(getattr(inst, attr, None)):
                 raise ValueError("Instrument 缺 %s 方法" % attr)
     except ValueError as e:
         errors.append("%s：%s" % (src, e))
+        return None
+    except (Exception, SystemExit) as e:
+        errors.append("%s：装载声明异常（%s: %s）"
+                      % (src, type(e).__name__, e))
         return None
     return inst
 
@@ -195,7 +204,8 @@ def file_of(pid):
 def load_plugins():
     """扫描插件目录 → (plugins: {id: Instrument}, errors: [str])。
     先按 MANIFEST.order（同 order 按 id）排序再判重复/撞键：order 决定
-    界面顺序与撞号优先级，与文件名无关。"""
+    撞号优先级与「未记录导入顺序」时的兜底排序，与文件名无关。界面顺序
+    由 order_by_import 按持久化的用户导入序列重排。"""
     plugins, errors = {}, []
     _FILES.clear()
     d = user_dir()
@@ -211,7 +221,7 @@ def load_plugins():
                 # 插件里的 dataclass/typing 取 __module__ 依赖登记
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 errors.append("%s 装载失败：%s: %s"
                               % (fp.name, type(e).__name__, e))
                 continue
@@ -245,6 +255,22 @@ def load_plugins():
         plugins[pid] = inst
         _FILES[pid] = str(fp.resolve())
     return plugins, errors
+
+
+def order_by_import(plugins, order):
+    """按用户导入顺序重排注册表 → (有序 {id: Instrument}, 新 id 序列)。
+
+    order=config.instrumentOrder 持久化的导入序列；未记录的插件（随包
+    初装/手工投放/旧配置）按 load_plugins 的确定性序补在末尾。删除后序列
+    自动修剪，重导的 id 视为新导入、追加到末尾。所有前端展示（端口卡/
+    计数/移调列/插件卡/编排音色栏）都按此 dict 顺序渲染。"""
+    seq, seen = [], set()
+    for pid in order or ():
+        if isinstance(pid, str) and pid in plugins and pid not in seen:
+            seen.add(pid)
+            seq.append(pid)
+    seq.extend(pid for pid in plugins if pid not in seen)
+    return {pid: plugins[pid] for pid in seq}, seq
 
 
 def build_routes(plugins):

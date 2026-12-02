@@ -272,6 +272,24 @@ def test_original_pitch_explicit_send_heals_stuck_keyboard(monkeypatch):
     assert len(app.insts["ax"].switcher.msgs) == 1
 
 
+def test_shift_cc_zero_is_declared():
+    """CC0 是合法控制器：MANIFEST.shift.cc=0 不能被 falsy 判成未声明，
+    否则界面有移调卡、/shift 却静默 no-op。"""
+    class _P:
+        MANIFEST = {"id": "z", "name": "Z", "short": "Z",
+                    "shift": {"cc": 0, "limit": 12, "same": "skip",
+                              "notes": {48: -1}}}
+
+        def shift_msgs(self, total, cfg):
+            return []
+
+    rt = kbd_auto.InstRuntime(_P(), {})
+    app = types.SimpleNamespace(insts={"z": rt},
+                                _shift_reachable=lambda k: True)
+    assert sg.App._shift_plan(app, "z", delta=1) == ("send", 1, False)
+    assert rt.shift == 1
+
+
 def test_switcher_absent_does_not_accumulate(monkeypatch):
     """收发器/端口不在：值不累计、不显示假音高（旧实现先记账再发送，连点
     会一路加到最大值而琴上毫无反应）；接上后按时间线重来。"""

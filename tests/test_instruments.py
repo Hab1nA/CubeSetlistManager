@@ -89,7 +89,7 @@ def test_builtins_load_and_public_defs():
     defs = instruments.public_defs(plugins)
     assert [d["id"] for d in defs] == ["juno", "ax"]
     juno = defs[0]
-    # 插件自述卡片行（统一 label/value 规范，1-8 行）
+    # 插件自述卡片行（统一 label/value 规范，恰好 4 行）
     assert juno["card"][0] == {"label": "音色音区",
                                "value": "C4–A4（10 槽）"}
     # 卡片统一规范：恰好 4 行，所有插件同构
@@ -175,6 +175,41 @@ def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
     for f in ("raises.py", "noinst.py", "badapi.py", "badshape.py"):
         assert f in joined, f
     assert "_private.py" not in joined               # 下划线开头跳过
+
+
+def test_systemexit_and_manifest_errors_isolated(tmp_path, monkeypatch):
+    """插件是不可信代码：exec 期 SystemExit、构造期 SystemExit、MANIFEST
+    属性抛异常都只能降级记错，不得冲出装载器（否则程序起不来/导入不回滚）。"""
+    monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    (tmp_path / "exit_mod.py").write_text(
+        "raise SystemExit(3)\n", encoding="utf-8")
+    (tmp_path / "exit_init.py").write_text(
+        "class Instrument:\n"
+        "    def __init__(self):\n"
+        "        raise SystemExit(2)\n", encoding="utf-8")
+    (tmp_path / "bad_manifest.py").write_text(
+        "class Instrument:\n"
+        "    @property\n"
+        "    def MANIFEST(self):\n"
+        "        raise RuntimeError('bad manifest')\n", encoding="utf-8")
+    plugins, errors = instruments.load_plugins()
+    assert plugins == {}
+    joined = "\n".join(errors)
+    for f in ("exit_mod.py", "exit_init.py", "bad_manifest.py"):
+        assert f in joined, (f, errors)
+
+
+def test_order_by_import_appends_and_prunes():
+    """界面顺序=持久化的导入序列：已记录的先行，未记录/新导入的补末尾，
+    失效 id 自动修剪；非法项忽略。"""
+    plugins = {"juno": object(), "ax": object(), "demo": object()}
+    ordered, seq = instruments.order_by_import(
+        plugins, ["ax", "ghost", "ax"])
+    assert list(ordered) == ["ax", "juno", "demo"]
+    assert seq == ["ax", "juno", "demo"]
+    ordered, seq = instruments.order_by_import(plugins, [1, None, "demo"])
+    assert list(ordered) == ["demo", "juno", "ax"]
+    assert seq == ["demo", "juno", "ax"]
 
 
 def test_duplicate_id_skipped(tmp_path, monkeypatch):

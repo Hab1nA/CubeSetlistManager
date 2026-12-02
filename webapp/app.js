@@ -2623,6 +2623,13 @@ function buildInstSlotGrids(defs) {
   if (wrap.dataset.sig === sig) return;
   wrap.dataset.sig = sig;
   wrap.innerHTML = "";
+  if (!defs.length) {   // 零插件：卡片不留白，给出与插件栏同款空态
+    const p = document.createElement("div");
+    p.className = "empty-state sm";
+    p.textContent = "未装载任何乐器插件";
+    wrap.appendChild(p);
+    return;
+  }
   defs.forEach(def => {
     const lb = document.createElement("div");
     lb.className = "lbl dt-inst";
@@ -2676,7 +2683,9 @@ async function refreshKbdDetail() {
     const es = es0;
     // 仅异常态提示（装载中/不可用）；正常态不显计数（画蛇添足已删）
     $("#dt-kbd-stat").textContent = es.loading ? "映射装载中…" : "";
-    const defs = (d.defs && d.defs.length) ? d.defs : instDefs();
+    // defs=[] 是有效状态（插件被删光），不得回落到陈旧的本地 kbData；
+    // 仅旧宿主缺字段时才用本地清单兜底
+    const defs = Array.isArray(d.defs) ? d.defs : instDefs();
     buildInstSlotGrids(defs);
     defs.forEach(def => {
       const g = $("#dt-slots-" + def.id);
@@ -3286,7 +3295,6 @@ async function refreshInstCards() {
     const r = await fetch("/instruments");
     if (!r.ok) return;
     const d = await r.json();
-    $("#inst-plug-dir").textContent = d.dir ? "插件目录：" + d.dir : "";
     const box = $("#inst-cards");
     const sig = JSON.stringify([d.defs || [], d.errors || []]);
     if (box.dataset.sig === sig) return;
@@ -3348,6 +3356,8 @@ async function pluginDelete(id) {
     toast("插件已删除");
     refreshInstCards();
     refreshKbd(true);
+  } else {
+    toast(j.error || "删除插件失败", "err");
   }
 }
 $("#inst-import").addEventListener("click", async () => {
@@ -3358,6 +3368,8 @@ $("#inst-import").addEventListener("click", async () => {
     toast("插件已导入并装载");
     refreshInstCards();
     refreshKbd(true);
+  } else {
+    toast(j.error || "导入插件失败", "err");
   }
 });
 

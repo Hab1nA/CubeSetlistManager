@@ -1679,7 +1679,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._run_on_app(lambda: None,
                              result_fn=self.server.app._kbd_record_poll_web)
         elif path == "/instruments":
-            # 乐器插件面（设置页卡）：声明清单 + 装载错误 + 外部插件目录。
+            # 乐器插件面（乐器页栏）：声明清单 + 装载错误 + 插件目录。
             # 纯内存快照，HTTP 线程直出（不碰 Tk）
             app = self.server.app
             defs = getattr(app, "_inst_defs", None)
@@ -1848,7 +1848,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: app._set_video_mode(note, mode))
 
     def _h_shift(self, body, _ip):
-        """乐器页移调卡点击：inst=乐器插件 id（juno/ax/外部插件），
+        """乐器页移调卡点击：inst=乐器插件 id（juno/ax/导入插件），
         delta=±1 半音/±12 八度步进，0=归零；执行在 Tk 线程。"""
         app = self.server.app
         inst, delta = body.get("inst"), body.get("delta")
@@ -2116,7 +2116,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: fn(body.get("path")), timeout=30.0)
 
     def _h_plugin_delete(self, body, ip):
-        """删除外部乐器插件（内置与目录外文件拒绝）：与导入同门。"""
+        """删除乐器插件文件（仅插件目录内，目录外拒绝）：与导入同门。"""
         app = self.server.app
         if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
@@ -2146,10 +2146,13 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: self.server.app._kbd_apply_web(body))
 
     def _def_inst(self, app, body):
-        """载荷缺 inst：取注册表首个乐器（前端恒带；兼容旧客户端）。"""
+        """载荷缺 inst：取注册表首个乐器（前端恒带；兼容旧客户端）。
+        非字符串 id 一律回报空串（下游 400 未知乐器），不得静默落到首件。"""
         inst = body.get("inst")
         if isinstance(inst, str) and inst:
             return inst
+        if inst not in (None, ""):
+            return ""
         insts = getattr(app, "insts", None) or {}
         return next(iter(insts), "")
 

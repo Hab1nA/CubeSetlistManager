@@ -594,6 +594,7 @@ input.invalid { border-color: var(--err) !important; }
 .inst-card .kv { font-size: var(--f-xs); padding: 3px 0; min-height: 22px; }
 .inst-card .kv .v { min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; max-width: 72%; }
+.inst-err { overflow-wrap: anywhere; }
 .inst-err { grid-column: 1 / -1; margin: 0; }
 .kv .v.warn { color: var(--warn); }
 .mr-cell { display: flex; align-items: center; gap: 8px; }
