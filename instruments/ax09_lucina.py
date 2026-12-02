@@ -33,6 +33,12 @@ MANIFEST = {
               # F2↓半音 F#2↑半音 G2↓八度 G#2↑八度
               "notes": {53: -1, 54: 1, 55: -12, 56: 12}},
     "preload": {"cc": 19},
+    "card": [
+        {"label": "音色音区", "value": "C5–F5（6 槽）"},
+        {"label": "移调", "value": "CC17 ±12 半音（弯音钉位）"},
+        {"label": "预载", "value": "CC19（bank 预载）"},
+        {"label": "接收", "value": "仅 USB COMPUTER 口"},
+    ],
 }
 
 

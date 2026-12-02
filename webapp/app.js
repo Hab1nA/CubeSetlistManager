@@ -278,9 +278,9 @@ const PAGE_REFRESH = {
     refreshKbdDetail();
   },
   pedal: () => { refreshPedal(true); refreshPedalDevices(); },
-  kbd: () => refreshKbd(),
+  kbd: () => { refreshKbd(); refreshInstCards(); },
   vj: () => refreshVj(true),
-  settings: () => { refreshSettings(); refreshMr(); refreshInstruments(); },
+  settings: () => { refreshSettings(); refreshMr(); },
 };
 function pageRefresh(page) {
   const fn = PAGE_REFRESH[page];
@@ -3265,55 +3265,81 @@ function renderScore(d, fields) {
   stScoreNote();
 }
 
-async function refreshInstruments() {
-  // 设置页「乐器插件」卡：已装载清单 + 装载错误 + 外部插件目录。
-  // 纯状态展示（拖放导入通道=直接把 .py 放进目录后重启），无表单脏态
+function instCardRows(def) {
+  // 卡片内容统一规范：插件用 MANIFEST.card 声明 label/value 文本行；
+  // 未声明（旧外部插件）时由宿主生成音区/移调/预载行兜底
+  if (Array.isArray(def.card) && def.card.length) return def.card;
+  const rows = [{label: "音色音区", value: noteName(def.slots[0]) + "–"
+      + noteName(def.slots[1]) + "（" + (def.slots[1] - def.slots[0] + 1)
+      + " 槽）"}];
+  if (def.shift) {
+    rows.push({label: "移调", value: "CC" + def.shift.cc + " ±"
+        + def.shift.limit});
+  }
+  if (def.preload != null) rows.push({label: "预载", value: "CC" + def.preload});
+  return rows;
+}
+async function refreshInstCards() {
+  // 乐器页「乐器插件」栏：每插件一张卡（标题/来源徽/插件声明行/删除），
+  // 装载错误逐条列出。纯状态展示，无表单脏态；签名守卫防每拍重建。
   try {
     const r = await fetch("/instruments");
     if (!r.ok) return;
     const d = await r.json();
-    $("#st-inst-dir").textContent = d.dir || "";
-    const box = $("#st-inst-list");
+    $("#inst-plug-dir").textContent = d.dir ? "插件目录：" + d.dir : "";
+    const box = $("#inst-cards");
+    const sig = JSON.stringify([d.defs || [], d.errors || []]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
     box.innerHTML = "";
     (d.defs || []).forEach(def => {
-      const row = document.createElement("div");
-      row.className = "kv";
-      const k = document.createElement("span");
-      k.className = "k";
-      k.textContent = def.name;
-      const end = document.createElement("span");
-      end.className = "inst-row-end";
-      const v = document.createElement("span");
-      v.className = "v";
-      v.textContent = "音符 " + noteName(def.slots[0]) + "–"
-          + noteName(def.slots[1]) + (def.shift
-              ? " · 移调 CC" + def.shift.cc + " ±" + def.shift.limit : "")
-          + (def.source === "file" ? " · 外部" : " · 内置");
-      end.appendChild(v);
+      const card = document.createElement("div");
+      card.className = "card inst-card";
+      const head = document.createElement("div");
+      head.className = "inst-card-head";
+      const name = document.createElement("span");
+      name.className = "inst-card-name";
+      name.textContent = def.name;
+      const badge = document.createElement("span");
+      badge.className = "badge" + (def.source === "file" ? " ext" : "");
+      badge.textContent = def.source === "file" ? "外部" : "内置";
+      head.append(name, badge);
       if (def.source === "file") {
         const del = document.createElement("button");
-        del.className = "btn ghost xs s-clear";
-        del.textContent = "删除";
-        del.title = "删除插件文件「" + (def.file || def.id)
-            + "」并立即卸载";
+        del.className = "btn ghost xs s-clear inst-del";
+        del.textContent = "删除插件";
+        del.title = "删除插件文件「" + (def.file || def.id) + "」并立即卸载";
         del.addEventListener("click", ev => {
           ev.stopPropagation();
           armConfirm(del, () => pluginDelete(def.id), "确认删除？");
         });
-        end.appendChild(del);
+        head.appendChild(del);
       }
-      row.append(k, end);
-      box.appendChild(row);
+      card.appendChild(head);
+      instCardRows(def).forEach(row => {
+        const kv = document.createElement("div");
+        kv.className = "kv";
+        const k = document.createElement("span");
+        k.className = "k";
+        k.textContent = row.label;
+        const v = document.createElement("span");
+        v.className = "v";
+        v.textContent = row.value;
+        v.title = row.value;
+        kv.append(k, v);
+        card.appendChild(kv);
+      });
+      box.appendChild(card);
     });
     (d.errors || []).forEach(err => {
       const p = document.createElement("p");
-      p.className = "dim sm-txt";
+      p.className = "dim sm-txt inst-err";
       p.textContent = err;
       box.appendChild(p);
     });
     if (!(d.defs || []).length && !(d.errors || []).length) {
       const p = document.createElement("p");
-      p.className = "dim sm-txt";
+      p.className = "dim sm-txt inst-err";
       p.textContent = "未装载任何乐器插件";
       box.appendChild(p);
     }
@@ -3324,17 +3350,17 @@ async function pluginDelete(id) {
   const j = await post("/plugins/delete", {id});
   if (j.ok) {
     toast("插件已删除");
-    refreshInstruments();
+    refreshInstCards();
     refreshKbd(true);
   }
 }
-$("#st-inst-import").addEventListener("click", async () => {
+$("#inst-import").addEventListener("click", async () => {
   const p = await post("/pickdir", {kind: "py"});
   if (p._st !== 200 || !p.path) return;  // 取消选择/宿主不支持：静默
   const j = await post("/plugins/import", {path: p.path});
   if (j.ok) {
     toast("插件已导入并装载");
-    refreshInstruments();
+    refreshInstCards();
     refreshKbd(true);
   }
 });
@@ -3798,7 +3824,7 @@ setInterval(() => {
 }, 1500);
 setInterval(() => {
   if (pageOn("setlist")) { refreshPoints(); refreshKbdDetail(); }
-  if (pageOn("kbd")) refreshKbd();   // 状态行/移调徽标随切歌走
+  if (pageOn("kbd")) { refreshKbd(); refreshInstCards(); }   // 状态行/移调徽标随切歌走
 }, 1500);
 setInterval(() => { if (pageOn("pedal")) refreshPedal(); }, 1500);
 // 谱面服务器「上次信号」实时刷新：演出前就坐在设置页发测试音符看结果，
@@ -3824,5 +3850,5 @@ refreshKbd();
 refreshVj();
 refreshSettings();
 refreshMr();
-refreshInstruments();
+refreshInstCards();
 booted = true;

@@ -282,6 +282,14 @@
           <p><b>上方键位</b>：增量步进，两种写法可混用；推荐使用 CC 轨写法。</p>
         </div>
       </div>
+      <div class="card" id="inst-plugin-card">
+        <h3>乐器插件
+          <button id="inst-import" class="btn ghost sm"
+            title="选择一个 .py 插件文件导入并立即装载">导入插件</button></h3>
+        <div id="inst-cards" class="inst-cards"></div>
+        <p class="dim sm-txt" id="inst-plug-dir"></p>
+        <p class="dim sm-txt">每个插件一张卡片（内容由插件声明）；外部插件的卡片上有「删除插件」。单文件 .py 放在程序同目录 plugins 文件夹亦可，导入/删除立即生效</p>
+      </div>
       <div class="page-foot">
         <span class="dim sm-txt" id="kb-foot">应用后生效：各乐器输入输出端口</span>
         <button id="kb-refresh" class="btn ghost">刷新端口</button>
@@ -456,13 +464,6 @@
         <div class="kv"><span class="k">上次信号</span>
           <span class="mr-cell"><span class="v off" id="st-score-last">尚未发送</span></span></div>
         <p class="dim sm-txt">启动音符画在进歌前 N 小节第一拍，走「移动端遥控」的翻谱端口；保存即按当前曲目发一次预载</p>
-      </div>
-      <div class="card"><h3>乐器插件
-        <button id="st-inst-import" class="btn ghost sm"
-          title="选择一个 .py 插件文件导入并立即装载">导入插件</button></h3>
-        <div id="st-inst-list"></div>
-        <p class="dim sm-txt" id="st-inst-dir"></p>
-        <p class="dim sm-txt">外部乐器=单文件 .py（参照内置两件的写法）；导入/删除立即生效，装载失败只降级并在上方列出</p>
       </div>
       <div class="page-foot">
         <span class="dim sm-txt">应用后生效：上方全部设置</span>

@@ -79,6 +79,10 @@ def test_builtins_load_and_public_defs():
     defs = instruments.public_defs(plugins)
     assert [d["id"] for d in defs] == ["juno", "ax"]
     juno = defs[0]
+    # 插件自述卡片行（统一 label/value 规范，1-8 行）
+    assert juno["card"][0] == {"label": "音色音区",
+                               "value": "C4–A4（10 槽）"}
+    assert len(juno["card"]) == 4 and len(defs[1]["card"]) == 4
     assert juno["name"] == "JUNO DS-88"
     assert juno["slots"] == [72, 81] and juno["preload"] == 18
     assert juno["shift"]["cc"] == 16 and juno["shift"]["limit"] == 24
@@ -264,6 +268,10 @@ CFG_AX = GOOD.replace('"configKey": "demo"', '"configKey": "ax"').replace(
 PRELOAD_EQ_CC = GOOD.replace('"preload": {"cc": 21}',
                              '"preload": {"cc": 20}').replace(
     '"id": "demo"', '"id": "preloadclash"')
+BAD_CARD = GOOD.replace(
+    '"slotKey": "demo",',
+    '"slotKey": "demo",' + chr(10) + '    "card": [{"label": 1, "value": "x"}],'
+).replace('"id": "demo"', '"id": "badcard"')
 
 
 def test_alias_declaration_guarded(tmp_path, monkeypatch):
@@ -272,11 +280,11 @@ def test_alias_declaration_guarded(tmp_path, monkeypatch):
     plugins, errors = _load_with(
         tmp_path, monkeypatch, aliasres=ALIAS_RESERVED,
         aliasself=ALIAS_SELF, aliasbad=ALIAS_BAD, cfgax=CFG_AX,
-        preloadclash=PRELOAD_EQ_CC)
+        preloadclash=PRELOAD_EQ_CC, badcard=BAD_CARD)
     assert list(plugins) == ["juno", "ax"]
     joined = chr(10).join(errors)
     for f in ("aliasres.py", "aliasself.py", "aliasbad.py", "cfgax.py",
-              "preloadclash.py"):
+              "preloadclash.py", "badcard.py"):
         assert f in joined, f
 
 

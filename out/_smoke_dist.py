@@ -19,8 +19,8 @@ import urllib.request
 import websocket
 
 CDP = 9233
-EXE = os.path.join("dist", "Cube Setlist Manager",
-                   "Cube Setlist Manager.exe")
+EXE = os.environ.get("SMOKE_EXE") or os.path.join(
+    "dist", "Cube Setlist Manager", "Cube Setlist Manager.exe")
 assert os.path.exists(EXE), EXE
 CFG = pathlib.Path(EXE).parent / "config.json"
 
@@ -127,10 +127,13 @@ try:
         " && document.querySelectorAll('#inst-shift-cols .shift-col').length"
         "===%d && document.querySelectorAll('#inst-counts span').length===%d"
         % (expect, expect, expect))
-    checks["inst-settings"] = js(
-        "document.querySelector('.b-settings').click();"
-        "return document.querySelectorAll('#st-inst-list .kv').length===%d"
-        " && !!document.getElementById('st-inst-import')" % expect)
+    checks["inst-cards"] = js(
+        "document.querySelector('.b-kbd').click();"
+        "if(document.getElementById('inst-plugin-card')===null)return false;"
+        "const n=document.querySelectorAll('#inst-cards .inst-card').length;"
+        "const d=document.querySelectorAll('#inst-cards .inst-del').length;"
+        "return n===%d && d===0 && !!document.getElementById('inst-import')"
+        % expect)
 # 打包版导入/删除热重载：临时 .py → 导入后 defs+1 → 删除后回原数
     smoke_src = pathlib.Path(tempfile.gettempdir()) / (
         "smoke_plugin_%d.py" % os.getpid())

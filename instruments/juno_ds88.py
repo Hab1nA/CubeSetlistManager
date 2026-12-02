@@ -49,6 +49,13 @@ MANIFEST = {
               # C2↓半音 C#2↑半音 D2↓八度 D#2↑八度
               "notes": {48: -1, 49: 1, 50: -12, 51: 12}},
     "preload": {"cc": 18},
+    # 设置页/乐器页插件卡的展示行（统一规范：label/value 文本行）
+    "card": [
+        {"label": "音色音区", "value": "C4–A4（10 槽）"},
+        {"label": "移调", "value": "CC16 ±24 半音（SysEx 调音）"},
+        {"label": "预载", "value": "CC18（bank 预载）"},
+        {"label": "切换", "value": "SysEx 模式 + BS/PC 双通道"},
+    ],
 }
 
 

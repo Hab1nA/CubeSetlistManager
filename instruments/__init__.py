@@ -132,6 +132,18 @@ def _check_manifest(m):
                 raise ValueError("shift.notes 音符须为 0-127 整数")
             if not isinstance(dlt, int) or isinstance(dlt, bool)                     or dlt not in _SHIFT_STEPS:
                 raise ValueError("shift.notes 步进须为 -12/-1/1/12")
+    card = m.get("card")
+    if card is not None:
+        if not isinstance(card, list) or not 1 <= len(card) <= 8:
+            raise ValueError("card 须为 1-8 行的列表")
+        for row in card:
+            if not isinstance(row, dict):
+                raise ValueError("card 行须为 {label, value}")
+            lab, val = row.get("label"), row.get("value")
+            if not isinstance(lab, str) or not lab.strip() or len(lab) > 16:
+                raise ValueError("card.label 须为 1-16 字字符串")
+            if not isinstance(val, str) or not val.strip() or len(val) > 64:
+                raise ValueError("card.value 须为 1-64 字字符串")
     pr = m.get("preload")
     if pr is not None:
         if not isinstance(pr, dict) or not isinstance(pr.get("cc"), int)                 or isinstance(pr.get("cc"), bool)                 or not 0 <= pr["cc"] <= 127:
@@ -299,5 +311,9 @@ def public_defs(plugins):
                                  sorted(sh["notes"].items())]}
                       if sh.get("cc") is not None else None),
             "preload": (m.get("preload") or {}).get("cc"),
+            # 插件自述的卡片行（统一规范：label/value 文本）；缺省=None，
+            # 前端回落宿主生成的音区/移调/预载行（兼容旧外部插件）
+            "card": ([{"label": r["label"], "value": r["value"]}
+                      for r in m["card"]] if m.get("card") else None),
         })
     return out
