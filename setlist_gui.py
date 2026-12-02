@@ -545,12 +545,13 @@ class App:
         for pid, plugin in self.plugins.items():
             m = plugin.MANIFEST
             icfg = dict(m["defaults"])
-            # 旧别名键（如 ax09 曾有的误写键 ax）读入兼容：别名=程序自己
-            # 的最近一次界面写入，覆盖主键；保存一律归一写 configKey
+            # 旧别名键（如 ax09 曾有的误写键 ax）读入兼容：主键声明为准，
+            # 别名只补主键缺的项；保存一律归一写 configKey（别名不再产生）
             for alias in m.get("configAliases") or ():
                 sec = cfg.get(alias)
                 if isinstance(sec, dict):
-                    icfg.update(sec)
+                    for k, v in sec.items():
+                        icfg.setdefault(k, v)
             sec = cfg.get(m["configKey"])
             if isinstance(sec, dict):
                 icfg.update(sec)

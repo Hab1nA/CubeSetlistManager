@@ -2093,6 +2093,7 @@ const noteName = n => NOTE_NAMES[n % 12] + (Math.floor(n / 12) - 2);
 // 不吃 portStatus 3s 快照的陈旧 pos 窗）
 function fillPortSel(id, list, hintKey, devHint) {
   const sel = $("#" + id);
+  if (!sel) return;   // 插件声明单向口（ports.in/out=false）不建该下拉
   const entries = (kbData.ports || {})[list] || [];
   const names = entries.map(e => e.name);
   const sig = id + ":" + entries.map(e => e.name + "#" + e.dev).join("|")
@@ -2157,6 +2158,7 @@ function fillPortSel(id, list, hintKey, devHint) {
 }
 function portSelVal(id, hint, pos) {   // 选中当前配置对应的候选
   const sel = $("#" + id);
+  if (!sel) return;                    // 单向口插件无该下拉（见 fillPortSel）
   const entries = (kbData.ports || {})[sel.dataset.list] || [];
   if (hint) {
     let i = pos > 1 ? entries.findIndex(e => e.name === hint
@@ -2785,6 +2787,7 @@ $("#kb-save").addEventListener("click", async () => {
   }
   const pick = (id, hint, dev) => {
     const sel = $("#" + id);
+    if (!sel) return {name: hint, dev: dev || 0};   // 单向口插件无该下拉
     const i = Number(sel.value);
     if (sel.value === "-1" || sel.value === "" || isNaN(i))
       // 幽灵项/空值：保名保序号（hint 未配置时为空=停用，不误绑第一口）

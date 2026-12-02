@@ -1028,6 +1028,31 @@ def test_kbd_web_song_slots_and_validation(tmp_path):
     assert sg.App._slots_save_web(fake, "ghost", {}) == "未知乐器：ghost"
 
 
+def test_kbd_apply_web_persists_config_key():
+    """端口保存：按 insts 字典写入各插件 cfg，落盘键=插件 configKey
+    （ax09 而非历史误写键 ax）；旧扁平键兼容热同步窗口。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    saved = {}
+    fake = types.SimpleNamespace(
+        insts={"juno": juno_rt, "ax": ax_rt},
+        _persist_config=lambda **k: saved.update(k))
+    fake._apply_ports_kbd = lambda changed: None
+    assert sg.App._kbd_apply_web(fake, {"insts": {
+        "juno": {"in": "J1", "out": "J2", "inDev": 1, "outDev": 2},
+        "ax": {"in": "A1", "out": "A2", "inDev": 0, "outDev": 3}}}) is None
+    assert juno_rt.cfg["inHint"] == "J1" and juno_rt.cfg["dev"] == 2
+    assert juno_rt.cfg["outHint"] == "J2" and juno_rt.cfg["inDev"] == 1
+    assert ax_rt.cfg["outHint"] == "A2" and ax_rt.cfg["dev"] == 3
+    assert set(saved) == {"juno", "ax09"}
+    assert saved["ax09"]["outHint"] == "A2"
+    # 旧扁平键（junoIn/axOut…）兼容：热同步 webapp 时的过渡窗
+    saved.clear()
+    assert sg.App._kbd_apply_web(
+        fake, {"junoIn": "X", "axOut": "Y"}) is None
+    assert juno_rt.cfg["inHint"] == "X" and ax_rt.cfg["outHint"] == "Y"
+    assert set(saved) == {"juno", "ax09"}
+
+
 def test_kbd_test_web_song_key(tmp_path, monkeypatch):
     """R5：试听带 songKey——未装载曲从旁挂文件现读，装载曲走 live；
     未配置给明确报错（红队 P1-5）。"""

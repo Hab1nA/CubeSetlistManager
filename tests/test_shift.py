@@ -641,6 +641,7 @@ def test_shift_step_direct():
     app.insts["ax"].switcher = None                             # 没配输出口：报错不记账
     assert sg.App._shift_step(app, "ax", 1) == sg.ui_text.SHIFT_NO_OUTPUT
     assert app.insts["ax"].shift == 0
+    assert "未知乐器" in sg.App._shift_step(app, "ghost", 1)   # 插件已删的陈旧前端
 
 
 def _drain(app):
