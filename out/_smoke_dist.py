@@ -12,6 +12,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -130,6 +131,39 @@ try:
         "document.querySelector('.b-settings').click();"
         "return document.querySelectorAll('#st-inst-list .kv').length===%d"
         " && !!document.getElementById('st-inst-import')" % expect)
+# 打包版导入/删除热重载：临时 .py → 导入后 defs+1 → 删除后回原数
+    smoke_src = pathlib.Path(tempfile.gettempdir()) / (
+        "smoke_plugin_%d.py" % os.getpid())
+    smoke_src.write_text(
+        "# -*- coding: utf-8 -*-\n"
+        "import kbd_auto\n"
+        "MANIFEST = {'id': 'smoke', 'name': 'Smoke', 'api': 1,\n"
+        "            'configKey': 'smoke', 'slotKey': 'smoke',\n"
+        "            'defaults': dict(inHint='S', outHint='S'),\n"
+        "            'slots': {'from': 120, 'to': 121}}\n"
+        "class Instrument(kbd_auto.InstrumentBase):\n"
+        "    MANIFEST = MANIFEST\n"
+        "    def switch_msgs(self, slot, cfg): return []\n"
+        "    def shift_msgs(self, total, cfg): return []\n",
+        encoding="utf-8")
+    checks["plugin-import"] = js(
+        "const r=await fetch('/plugins/import',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({path:%s})});"
+        "if(!r.ok)return false;"
+        "const d=await (await fetch('/instruments')).json();"
+        "return (d.defs||[]).length===%d"
+        % (json.dumps(str(smoke_src)), expect + 1))
+    checks["plugin-delete"] = js(
+        "const r=await fetch('/plugins/delete',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({id:'smoke'})});"
+        "const d=await (await fetch('/instruments')).json();"
+        "return r.ok && (d.defs||[]).length===%d" % expect)
+    try:
+        smoke_src.unlink()
+    except OSError:
+        pass
     checks["errs"] = js("return window.__errs||[]")
     ws.close()
     bad = [k for k, v in checks.items()
