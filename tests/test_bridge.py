@@ -19,8 +19,8 @@ import cpr_meta
 import daw_ctrl
 import hotspot
 import kbd_auto
-from instruments import ax09_lucina as ax_p
-from instruments import juno_ds88 as juno_p
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 import midi_ble
 import midi_bridge as mb
 import obs_ctrl

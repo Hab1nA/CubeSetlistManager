@@ -18,6 +18,7 @@ AX_GROUPS = ("SYNTH/PAD", "PIANO/KEYBOARD", "ORGAN/ACCORDION",
 
 MANIFEST = {
     "id": "ax",
+    "order": 20,
     "name": "AX-09 Lucina",
     "short": "AX-09",             # 日志/状态行短名
     "api": 1,

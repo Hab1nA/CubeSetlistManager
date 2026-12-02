@@ -32,6 +32,7 @@ BANK_MAP = {
 
 MANIFEST = {
     "id": "juno",
+    "order": 10,
     "name": "JUNO DS-88",
     "short": "JUNO",              # 日志/状态行短名
     "api": 1,

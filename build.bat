@@ -33,6 +33,9 @@ pyinstaller "Cube Setlist Manager.spec" --noconfirm || goto :err
 copy /y dist\_config.bak "dist\Cube Setlist Manager\config.json" >nul || goto :err
 copy /y dist\_playlist.bak "dist\Cube Setlist Manager\playlist.json" >nul || goto :err
 del dist\_config.bak dist\_playlist.bak >nul
+rem 随包装载的乐器插件（与用户导入同构：exe 同级 plugins/ 下的 .py 文件）
+if not exist "dist\Cube Setlist Manager\plugins" mkdir "dist\Cube Setlist Manager\plugins" >nul
+copy /y plugins\*.py "dist\Cube Setlist Manager\plugins" >nul || goto :err
 rem smoke: boot packed exe, assert /app loads+nav+no JS error (guards silent Tk fallback)
 py out\_smoke_dist.py || goto :err
 rem APK for /app.apk download endpoint: release-signed (0.16.3+ official channel; debug build would break upgrade for release-signature users)

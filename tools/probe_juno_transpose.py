@@ -24,8 +24,8 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import kbd_auto
-from instruments import ax09_lucina as ax_p
-from instruments import juno_ds88 as juno_p
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 import midi_bridge as mb
 
 DEV = 0x10                     # JUNO 设备 ID（与软件默认 deviceId 一致）

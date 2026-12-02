@@ -3093,9 +3093,9 @@ class App:
         rt = self.insts.get(str(pid))
         if rt is None:
             return "未知乐器：%s" % pid
-        builtin, src = instruments.source_of(pid)
-        if builtin or not src:
-            return "内置插件不可删除"
+        src = instruments.file_of(pid)
+        if not src:
+            return "插件文件未找到：%s" % pid
         p = pathlib.Path(src)
         try:
             if p.resolve().parent != instruments.user_dir().resolve():

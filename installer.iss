@@ -46,6 +46,9 @@ Source: "dist\{#SrcDir}\_internal\*"; \
     DestDir: "{app}\_internal"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "dist\{#SrcDir}\version.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; 随包乐器插件（与用户导入同构：exe 同级 plugins/，可删可换）
+Source: "dist\{#SrcDir}\plugins\*"; DestDir: "{app}\plugins"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Cubase 直控 driver 预铺：Cubase 启动时扫描用户脚本目录自动加载（卸载不

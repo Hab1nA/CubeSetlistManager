@@ -577,7 +577,7 @@ def test_load_slots_rejects_bad_types(tmp_path):
                  ' "63": {"pc": 1, "msb": null}, "64": {"pc": true}}}',
                  encoding="utf-8")
     import kbd_auto
-    from instruments import juno_ds88 as juno_p
+    from plugins import juno_ds88 as juno_p
     slots = kbd_auto.load_slots(str(tmp_path / "x.cpr"),
                                 legacy=juno_p.MANIFEST["legacyNotes"])
     # pc 类型洞全弃；msb:null 视为未提供（保留条目，映射语义=无 MSB）；
@@ -591,7 +591,7 @@ def test_tone_switcher_loop_survives_exception(monkeypatch):
     """发送线程裸 while True 曾被单次异常静默毒杀（音色/移调全场
     失效零日志）：现异常就地吞掉进日志，线程存活继续消费。"""
     import kbd_auto
-    from instruments import juno_ds88 as juno_p
+    from plugins import juno_ds88 as juno_p
     results = []
     sw = kbd_auto.ToneSwitcher(
         juno_p.Instrument(), dict(juno_p.MANIFEST["defaults"]), lambda m: None,

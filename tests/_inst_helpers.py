@@ -6,8 +6,8 @@ SimpleNamespace 桩没有类方法解析：被测方法内部再调 self._x 时�
 """
 import kbd_auto
 import setlist_gui
-from instruments import ax09_lucina as ax_p
-from instruments import juno_ds88 as juno_p
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 
 BIND_NAMES = (
     "_inst", "_load_inst_slots", "_clear_inst_slots", "_bump_switchers",

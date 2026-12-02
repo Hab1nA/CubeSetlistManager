@@ -3009,7 +3009,7 @@ const portOk = id => {
 };
 // 启动音符撞翻谱口消费者（翻页命令 + 各乐器槽位音符）会被本模块先截走、
 // 翻谱动作静默丢失——撞号集由 /settings 的 score.reserved 下发（随乐器
-// 插件声明变化），未装载时回落内置两件的占用；后端同表拒绝
+// 插件声明变化），未装载时回落随包两件的占用；后端同表拒绝
 let scoreReserved = new Set([48, 49,
     ...Array.from({length: 10}, (_, i) => 72 + i)]);
 function setScoreReserved(list) {
@@ -3266,18 +3266,18 @@ function renderScore(d, fields) {
 }
 
 function instCardRows(def) {
-  // 卡片内容统一规范：插件用 MANIFEST.card 声明 label/value 文本行；
-  // 未声明（旧外部插件）时由宿主生成音区/移调/预载行兜底
-  if (Array.isArray(def.card) && def.card.length) return def.card;
-  const rows = [{label: "音色音区", value: noteName(def.slots[0]) + "–"
-      + noteName(def.slots[1]) + "（" + (def.slots[1] - def.slots[0] + 1)
-      + " 槽）"}];
-  if (def.shift) {
-    rows.push({label: "移调", value: "CC" + def.shift.cc + " ±"
-        + def.shift.limit});
-  }
-  if (def.preload != null) rows.push({label: "预载", value: "CC" + def.preload});
-  return rows;
+  // 卡片统一规范：恰好 4 行 label/value（插件用 MANIFEST.card 声明）；
+  // 未声明（旧插件）时由宿主生成同构 4 行兜底，保证所有卡片等高同构
+  if (Array.isArray(def.card) && def.card.length === 4) return def.card;
+  return [
+    {label: "音色音区", value: noteName(def.slots[0]) + "–"
+        + noteName(def.slots[1]) + "（" + (def.slots[1] - def.slots[0] + 1)
+        + " 槽）"},
+    {label: "移调", value: def.shift
+        ? "CC" + def.shift.cc + " ±" + def.shift.limit : "—"},
+    {label: "预载", value: def.preload != null ? "CC" + def.preload : "—"},
+    {label: "音色切换", value: "BS + PC"},
+  ];
 }
 async function refreshInstCards() {
   // 乐器页「乐器插件」栏：每插件一张卡（标题/来源徽/插件声明行/删除），
@@ -3300,21 +3300,17 @@ async function refreshInstCards() {
       const name = document.createElement("span");
       name.className = "inst-card-name";
       name.textContent = def.name;
-      const badge = document.createElement("span");
-      badge.className = "badge" + (def.source === "file" ? " ext" : "");
-      badge.textContent = def.source === "file" ? "外部" : "内置";
-      head.append(name, badge);
-      if (def.source === "file") {
-        const del = document.createElement("button");
-        del.className = "btn ghost xs s-clear inst-del";
-        del.textContent = "删除插件";
-        del.title = "删除插件文件「" + (def.file || def.id) + "」并立即卸载";
-        del.addEventListener("click", ev => {
-          ev.stopPropagation();
-          armConfirm(del, () => pluginDelete(def.id), "确认删除？");
-        });
-        head.appendChild(del);
-      }
+      head.appendChild(name);
+      // 所有插件一视同仁：无内置/外部之分，卡片行尾均可删除
+      const del = document.createElement("button");
+      del.className = "btn ghost xs s-clear inst-del";
+      del.textContent = "删除插件";
+      del.title = "删除插件文件「" + (def.file || def.id) + "」并立即卸载";
+      del.addEventListener("click", ev => {
+        ev.stopPropagation();
+        armConfirm(del, () => pluginDelete(def.id), "确认删除？");
+      });
+      head.appendChild(del);
       card.appendChild(head);
       instCardRows(def).forEach(row => {
         const kv = document.createElement("div");

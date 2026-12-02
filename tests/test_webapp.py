@@ -22,8 +22,8 @@ import pedal
 import setlist_gui as sg
 import web_remote
 import _inst_helpers as _inst
-from instruments import ax09_lucina as ax_p
-from instruments import juno_ds88 as juno_p
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 
 _LOOPBACK = "127.0.0.1"
 
@@ -1195,19 +1195,19 @@ def test_plugin_import_and_delete(tmp_path, monkeypatch):
     hid.write_text("x", encoding="utf-8")
     assert "_" in sg.App._plugin_import_web(app, str(hid))
     assert "未选择" in sg.App._plugin_import_web(app, "")
-    # 删除：来源表判定（内置拒绝 / 目录外拒绝 / 目录内删除并重载）
+    # 删除：文件表判定（目录外拒绝 / 文件缺失拒绝 / 目录内删除并重载）
     outside = tmp_path / "outside.py"
     outside.write_text("x", encoding="utf-8")
-    app.insts = {"juno": object(), "out": object(), "demo": object()}
-    srcmap = {"juno": (True, None),
-              "out": (False, str(outside)),
-              "demo": (False, str(pdir / "demo_synth.py"))}
-    monkeypatch.setattr(sg.instruments, "source_of",
-                        lambda pid: srcmap.get(str(pid), (True, None)))
-    assert sg.App._plugin_delete_web(app, "juno") == "内置插件不可删除"
+    app.insts = {"juno": object(), "out": object(), "demo": object(),
+                 "nofile": object()}
+    filemap = {"out": str(outside),
+               "demo": str(pdir / "demo_synth.py")}
+    monkeypatch.setattr(sg.instruments, "file_of",
+                        lambda pid: filemap.get(str(pid)))
     assert "未知乐器" in sg.App._plugin_delete_web(app, "ghost")
     assert "拒绝删除" in sg.App._plugin_delete_web(app, "out")
     assert outside.exists()
+    assert "文件未找到" in sg.App._plugin_delete_web(app, "nofile")
     assert sg.App._plugin_delete_web(app, "demo") is None
     assert not (pdir / "demo_synth.py").exists()
     assert reloads == [1, 1]

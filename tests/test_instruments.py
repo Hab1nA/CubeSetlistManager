@@ -1,11 +1,21 @@
 # -*- coding: utf-8 -*-
 """乐器插件框架：内置装载/公开声明/外部插件投放/坏文件隔离/撞号拒绝。"""
 import pathlib
+import shutil
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import instruments
+
+REPO_PLUGINS = pathlib.Path(__file__).resolve().parents[1] / "plugins"
+
+
+def _seed(tmp_path):
+    """把随包插件复制进沙箱目录（所有乐器都是插件文件，无内置之分）。"""
+    for f in REPO_PLUGINS.glob("*.py"):
+        if not f.name.startswith("_"):
+            shutil.copyfile(f, tmp_path / f.name)
 
 GOOD = '''# -*- coding: utf-8 -*-
 import kbd_auto
@@ -82,7 +92,11 @@ def test_builtins_load_and_public_defs():
     # 插件自述卡片行（统一 label/value 规范，1-8 行）
     assert juno["card"][0] == {"label": "音色音区",
                                "value": "C4–A4（10 槽）"}
-    assert len(juno["card"]) == 4 and len(defs[1]["card"]) == 4
+    # 卡片统一规范：恰好 4 行，所有插件同构
+    assert len(juno["card"]) == instruments.CARD_ROWS
+    assert len(defs[1]["card"]) == instruments.CARD_ROWS
+    assert juno["file"] == "juno_ds88.py" and axfile(defs[1])
+    assert "source" not in juno
     assert juno["name"] == "JUNO DS-88"
     assert juno["slots"] == [72, 81] and juno["preload"] == 18
     assert juno["shift"]["cc"] == 16 and juno["shift"]["limit"] == 24
@@ -93,16 +107,19 @@ def test_builtins_load_and_public_defs():
     assert ax["shift"]["same"] == "skip"
 
 
-def test_public_defs_source_flags(tmp_path, monkeypatch):
-    """声明清单带来源：内置=builtin，外部带文件名（前端据此给删除按钮）。"""
+def axfile(d):
+    return d["file"] == "ax09_lucina.py"
+
+
+def test_public_defs_file_names(tmp_path, monkeypatch):
+    """所有插件一视同仁：声明清单只带文件名（无内置/外部来源字段）。"""
     defs = instruments.public_defs(instruments.load_plugins()[0])
-    assert [d["source"] for d in defs] == ["builtin", "builtin"]
-    assert defs[0]["file"] is None
+    assert [d["file"] for d in defs] == ["juno_ds88.py", "ax09_lucina.py"]
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
     (tmp_path / "demo_synth.py").write_text(GOOD, encoding="utf-8")
     plugins, _errs = instruments.load_plugins()
     ext = [d for d in instruments.public_defs(plugins) if d["id"] == "demo"][0]
-    assert ext["source"] == "file" and ext["file"] == "demo_synth.py"
+    assert ext["file"] == "demo_synth.py" and "source" not in ext
 
 
 FROZEN = """# -*- coding: utf-8 -*-
@@ -137,10 +154,10 @@ def test_frozen_dataclass_plugin_loads(tmp_path, monkeypatch):
     plugins, errors = instruments.load_plugins()
     assert errors == []
     assert "frozen" in plugins
-    assert instruments.source_of("frozen") == (False,
-                                               str(tmp_path / "frozen.py"))
+    assert instruments.file_of("frozen") == str(
+        (tmp_path / "frozen.py").resolve())
     d = [x for x in instruments.public_defs(plugins) if x["id"] == "frozen"][0]
-    assert d["source"] == "file" and d["file"] == "frozen.py"
+    assert d["file"] == "frozen.py" and "source" not in d
 
 
 def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
@@ -152,7 +169,7 @@ def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
     (tmp_path / "badshape.py").write_text(BAD_SHAPE, encoding="utf-8")
     (tmp_path / "_private.py").write_text(RAISES, encoding="utf-8")
     plugins, errors = instruments.load_plugins()
-    assert list(plugins) == ["juno", "ax", "demo"]   # 外置按文件名排序在后
+    assert list(plugins) == ["demo"]          # 沙箱只有这一件
     assert plugins["demo"].MANIFEST["name"] == "Demo Synth"
     joined = "\n".join(errors)
     for f in ("raises.py", "noinst.py", "badapi.py", "badshape.py"):
@@ -162,16 +179,17 @@ def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
 
 def test_duplicate_id_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
-    (tmp_path / "dup.py").write_text(
-        GOOD.replace('"id": "demo"', '"id": "juno"'), encoding="utf-8")
+    (tmp_path / "a.py").write_text(GOOD, encoding="utf-8")
+    (tmp_path / "b.py").write_text(GOOD, encoding="utf-8")   # 同 id
     plugins, errors = instruments.load_plugins()
-    assert list(plugins) == ["juno", "ax"]
+    assert list(plugins) == ["demo"]
     assert any("重复" in e for e in errors)
 
 
 def test_route_collision_first_wins(tmp_path, monkeypatch):
     """两件插件声明同一音符/控制器：先装载者保留，冲突逐条报错。"""
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    _seed(tmp_path)
     (tmp_path / "clash.py").write_text(COLLIDE, encoding="utf-8")
     plugins, _errs = instruments.load_plugins()
     routes, errors = instruments.build_routes(plugins)
@@ -215,8 +233,10 @@ DUP_CFG = GOOD.replace('"id": "demo"', '"id": "dupcfg"').replace(
     '"configKey": "demo"', '"configKey": "juno"')
 
 
-def _load_with(tmp_path, monkeypatch, **files):
+def _load_with(tmp_path, monkeypatch, seed=False, **files):
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    if seed:
+        _seed(tmp_path)
     for name, text in files.items():
         (tmp_path / (name + ".py")).write_text(text, encoding="utf-8")
     return instruments.load_plugins()
@@ -229,7 +249,7 @@ def test_manifest_runtime_contract_validation(tmp_path, monkeypatch):
         tmp_path, monkeypatch, badports=BAD_PORTS, nohint=NO_HINT,
         badlegacy=BAD_LEGACY, badstep=BAD_STEP, rescfg=RESERVED_CFG,
         resslot=RESERVED_SLOT)
-    assert list(plugins) == ["juno", "ax"]
+    assert list(plugins) == []
     joined = chr(10).join(errors)
     for f in ("badports.py", "nohint.py", "badlegacy.py", "badstep.py",
               "rescfg.py", "resslot.py"):
@@ -239,7 +259,7 @@ def test_manifest_runtime_contract_validation(tmp_path, monkeypatch):
 
 def test_config_slot_key_uniqueness(tmp_path, monkeypatch):
     """configKey/slotKey 跨插件唯一：撞键会让保存互相覆盖，后者拒装。"""
-    plugins, errors = _load_with(tmp_path, monkeypatch, dup=DUP_CFG)
+    plugins, errors = _load_with(tmp_path, monkeypatch, seed=True, dup=DUP_CFG)
     assert list(plugins) == ["juno", "ax"]
     assert any("dup.py" in e and "冲突" in e for e in errors)
 
@@ -278,7 +298,7 @@ def test_alias_declaration_guarded(tmp_path, monkeypatch):
     """configAliases 参与删除式迁移：保留段别名/自删别名/坏类型/
     占用他插件命名空间（内置 AX 的别名 ax）全部拒装。"""
     plugins, errors = _load_with(
-        tmp_path, monkeypatch, aliasres=ALIAS_RESERVED,
+        tmp_path, monkeypatch, seed=True, aliasres=ALIAS_RESERVED,
         aliasself=ALIAS_SELF, aliasbad=ALIAS_BAD, cfgax=CFG_AX,
         preloadclash=PRELOAD_EQ_CC, badcard=BAD_CARD)
     assert list(plugins) == ["juno", "ax"]
@@ -291,7 +311,7 @@ def test_alias_declaration_guarded(tmp_path, monkeypatch):
 def test_cross_table_collisions_reported(tmp_path, monkeypatch):
     """同一音符既是移调键又是槽位键 / 同一 CC 既是移调又是预载：
     派发优先级固定但必须逐条报错（否则设置页零提示）。"""
-    plugins, _errs = _load_with(tmp_path, monkeypatch, cross=CROSS)
+    plugins, _errs = _load_with(tmp_path, monkeypatch, seed=True, cross=CROSS)
     routes, errors = instruments.build_routes(plugins)
     assert routes["shift_note"][64][0] == "demo"
     assert routes["slot_note"][64] == "demo"

@@ -583,15 +583,15 @@ input.invalid { border-color: var(--err) !important; }
    （统一规范），来源徽与删除钮由宿主统一放在卡头 */
 .inst-cards { display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: var(--s3); }
+  gap: var(--s3); align-items: stretch; }
 .inst-card { background: var(--sur-2); border: 1px solid var(--line);
-  border-radius: 10px; padding: var(--s3); margin: 0; }
+  border-radius: 10px; padding: var(--s3); margin: 0; height: 100%;
+  display: flex; flex-direction: column; }
 .inst-card-head { display: flex; align-items: center; gap: var(--s2);
   margin-bottom: var(--s2); }
 .inst-card-name { font-size: var(--f-md); font-weight: 700; }
-.inst-card .badge.ext { color: var(--warn); }
 .inst-card-head .inst-del { margin-left: auto; flex: none; }
-.inst-card .kv { font-size: var(--f-xs); padding: 3px 0; }
+.inst-card .kv { font-size: var(--f-xs); padding: 3px 0; min-height: 22px; }
 .inst-card .kv .v { min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; max-width: 72%; }
 .inst-err { grid-column: 1 / -1; margin: 0; }

@@ -19,8 +19,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import kbd_auto
 import instruments
 import setlist_gui as sg
-from instruments import ax09_lucina as ax_p
-from instruments import juno_ds88 as juno_p
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 import web_remote
 
 LOOP = "127.0.0.1"

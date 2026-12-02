@@ -121,7 +121,7 @@ def p_preflight():
     log("OBS 进程：%s" % find_processes_by_prefix("obs64"))
     log("Cubase 进程：%s" % find_processes_by_prefix("cubase"))
     dump_windows("当前")
-    from instruments import juno_ds88 as juno_p
+    from plugins import juno_ds88 as juno_p
     jcfg = dict(juno_p.MANIFEST["defaults"])
     log("JUNO 缺席降级：%s" % kbd_auto.send_slot(
         jcfg, juno_p.switch_msgs({"msb": 85, "lsb": 64, "pc": 3}, jcfg)))

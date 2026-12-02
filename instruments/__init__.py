@@ -4,16 +4,15 @@
 一个乐器插件 = 一个 .py 文件：模块级 MANIFEST（声明式描述，驱动前端界面与
 触发路由）+ Instrument 类（继承 kbd_auto.InstrumentBase，实现 MIDI 协议）。
 
-装载面：
-- 内置两件随程序走（instruments/ 包，见 _builtin_modules）；
-- 外部插件放 <程序目录>/plugins/*.py（打包版=exe 同级；源码版=仓库根）。
-  文件名以 _ 开头跳过；装载失败只进 errors，不拖垮其它插件。
+所有乐器（含随程序分发的 JUNO/AX）都是同一目录下的插件文件，没有内置/
+外部之分：源码版扫描仓库根 `plugins/`，打包版扫描 exe 同级 `plugins/`
+（安装器/构建脚本负责把随包插件放进去）。文件名以 _ 开头跳过；装载失败
+只进 errors，不拖垮其它插件。
 
 MIDI 音符/CC 号在「Keyboard Automation」口上是全局稀缺资源：两件插件
-声明同一音符/控制器时先装载者胜（内置在前），冲突逐条记入 errors 并
-停用该条映射——演出场景宁可少一台琴的某个键，不可两台琴收乱。
+声明同一音符/控制器时先装载者胜（MANIFEST.order 小者先），冲突逐条记入
+errors 并停用该条映射——演出场景宁可少一台琴的某个键，不可两台琴收乱。
 """
-import importlib
 import importlib.util
 import pathlib
 import re
@@ -26,7 +25,7 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 
 
 def user_dir():
-    """外部插件目录（打包版=exe 同级 plugins；源码版=仓库根 plugins）。"""
+    """插件目录（打包版=exe 同级 plugins；源码版=仓库根 plugins）。"""
     base = (pathlib.Path(sys.executable).resolve().parent
             if getattr(sys, "frozen", False)
             else pathlib.Path(__file__).resolve().parent.parent)
@@ -44,10 +43,12 @@ _RESERVED_CONFIG = frozenset((
 _RESERVED_SLOT = frozenset(("pointSlots", "updated"))
 # 移调步进白名单（与 /shift 端点接受的 delta 一致）
 _SHIFT_STEPS = frozenset((-12, -1, 1, 12))
+# 卡片行数固定：所有插件卡片等高、信息位一致（统一撰写规范）
+CARD_ROWS = 4
 
 
 def _check_manifest(m):
-    """插件声明校验（信任边界：外部文件手写，坏形状必须挡在装载期）。
+    """插件声明校验（信任边界：手写文件，坏形状必须挡在装载期）。
     覆盖运行期契约：缺 inHint/outHint、ports 非 dict、legacyNotes 不可
     迭代、步进越界等都会在首帧 /kbd 或槽位装载时炸掉整个乐器面。"""
     if not isinstance(m, dict):
@@ -59,6 +60,10 @@ def _check_manifest(m):
         raise ValueError("api 版本不符（本程序支持 %d）" % PLUGIN_API)
     if not isinstance(m.get("name"), str) or not m["name"].strip():
         raise ValueError("name 缺失")
+    order = m.get("order", 100)
+    if not isinstance(order, int) or isinstance(order, bool) \
+            or not 0 <= order <= 999:
+        raise ValueError("order 须为 0-999 整数")
     for k in ("configKey", "slotKey"):
         if not isinstance(m.get(k), str) or not m[k].strip():
             raise ValueError("%s 缺失" % k)
@@ -90,10 +95,10 @@ def _check_manifest(m):
         if k in d and (not isinstance(d[k], int) or isinstance(d[k], bool)
                        or not 1 <= d[k] <= 16):
             raise ValueError("defaults.%s 须为 1-16 整数" % k)
-    for k in ("deviceId",):
-        if k in d and (not isinstance(d[k], int) or isinstance(d[k], bool)
-                       or not 0 <= d[k] <= 127):
-            raise ValueError("defaults.%s 须为 0-127 整数" % k)
+    if "deviceId" in d and (not isinstance(d["deviceId"], int)
+                            or isinstance(d["deviceId"], bool)
+                            or not 0 <= d["deviceId"] <= 127):
+        raise ValueError("defaults.deviceId 须为 0-127 整数")
     if "dev" in d and (not isinstance(d["dev"], int)
                        or isinstance(d["dev"], bool)):
         raise ValueError("defaults.dev 须为整数")
@@ -104,7 +109,8 @@ def _check_manifest(m):
         raise ValueError("ports 须为 {in: bool, out: bool}")
     legacy = m.get("legacyNotes")
     if legacy is not None:
-        if not isinstance(legacy, (set, frozenset, list, tuple))                 or any(not isinstance(n, int) or isinstance(n, bool)
+        if not isinstance(legacy, (set, frozenset, list, tuple)) \
+                or any(not isinstance(n, int) or isinstance(n, bool)
                        or not 0 <= n <= 127 for n in legacy):
             raise ValueError("legacyNotes 须为音符整数集合")
     sl = m.get("slots")
@@ -118,7 +124,9 @@ def _check_manifest(m):
         raise ValueError("slots.from 不得大于 to")
     sh = m.get("shift")
     if sh is not None:
-        if not isinstance(sh, dict) or not isinstance(sh.get("cc"), int)                 or isinstance(sh.get("cc"), bool)                 or not 0 <= sh["cc"] <= 127:
+        if not isinstance(sh, dict) or not isinstance(sh.get("cc"), int) \
+                or isinstance(sh.get("cc"), bool) \
+                or not 0 <= sh["cc"] <= 127:
             raise ValueError("shift.cc 须为 0-127 整数")
         if not isinstance(sh.get("limit"), int) or not 1 <= sh["limit"] <= 64:
             raise ValueError("shift.limit 须为 1-64 整数")
@@ -128,14 +136,16 @@ def _check_manifest(m):
         if not isinstance(notes, dict) or not notes:
             raise ValueError("shift.notes 须为非空 dict")
         for n, dlt in notes.items():
-            if not isinstance(n, int) or isinstance(n, bool)                     or not 0 <= n <= 127:
+            if not isinstance(n, int) or isinstance(n, bool) \
+                    or not 0 <= n <= 127:
                 raise ValueError("shift.notes 音符须为 0-127 整数")
-            if not isinstance(dlt, int) or isinstance(dlt, bool)                     or dlt not in _SHIFT_STEPS:
+            if not isinstance(dlt, int) or isinstance(dlt, bool) \
+                    or dlt not in _SHIFT_STEPS:
                 raise ValueError("shift.notes 步进须为 -12/-1/1/12")
     card = m.get("card")
     if card is not None:
-        if not isinstance(card, list) or not 1 <= len(card) <= 8:
-            raise ValueError("card 须为 1-8 行的列表")
+        if not isinstance(card, list) or len(card) != CARD_ROWS:
+            raise ValueError("card 须为恰好 %d 行的列表" % CARD_ROWS)
         for row in card:
             if not isinstance(row, dict):
                 raise ValueError("card 行须为 {label, value}")
@@ -146,7 +156,9 @@ def _check_manifest(m):
                 raise ValueError("card.value 须为 1-64 字字符串")
     pr = m.get("preload")
     if pr is not None:
-        if not isinstance(pr, dict) or not isinstance(pr.get("cc"), int)                 or isinstance(pr.get("cc"), bool)                 or not 0 <= pr["cc"] <= 127:
+        if not isinstance(pr, dict) or not isinstance(pr.get("cc"), int) \
+                or isinstance(pr.get("cc"), bool) \
+                or not 0 <= pr["cc"] <= 127:
             raise ValueError("preload.cc 须为 0-127 整数")
         if sh is not None and pr["cc"] == sh.get("cc"):
             raise ValueError("preload.cc 与 shift.cc 相同")
@@ -170,35 +182,24 @@ def _load_one(src, mod, errors):
     return inst
 
 
-def _builtin_modules():
-    """内置插件模块（静态 import：PyInstaller 的模块图才收得到）。"""
-    from . import ax09_lucina, juno_ds88
-    return (("juno_ds88", juno_ds88), ("ax09_lucina", ax09_lucina))
+# 插件文件表（id → 绝对路径）：不写实例属性——合规的 frozen dataclass 或
+# __slots__ Instrument 赋值会抛异常，不能拖垮装载。
+_FILES = {}
 
 
-# 插件来源表（id → (builtin, 文件路径)）：不写实例属性——合规的
-# frozen dataclass/__slots__ Instrument 赋值会抛异常，不能拖垮装载。
-_SOURCE = {}
-
-
-def source_of(pid):
-    """插件来源 → (是否内置, 文件路径|None)；未知 id 按内置处理。"""
-    builtin, path = _SOURCE.get(str(pid), (True, None))
-    return bool(builtin), path
+def file_of(pid):
+    """插件文件路径（未知 id → None）。"""
+    return _FILES.get(str(pid))
 
 
 def load_plugins():
-    """装载内置+外部插件 → (plugins: {id: Instrument}, errors: [str])。
-    顺序即界面顺序：内置在前，外部按文件名排序。"""
+    """扫描插件目录 → (plugins: {id: Instrument}, errors: [str])。
+    先按 MANIFEST.order（同 order 按 id）排序再判重复/撞键：order 决定
+    界面顺序与撞号优先级，与文件名无关。"""
     plugins, errors = {}, []
-    _SOURCE.clear()
-    mods = []
-    try:
-        mods.extend((name, mod, True, None)
-                    for name, mod in _builtin_modules())
-    except Exception as e:                  # 内置坏=程序缺陷，照常降级
-        errors.append("内置插件装载失败：%s" % e)
+    _FILES.clear()
     d = user_dir()
+    loaded = []
     if d.is_dir():
         for fp in sorted(d.glob("*.py")):
             if fp.name.startswith("_"):
@@ -210,17 +211,20 @@ def load_plugins():
                 # 插件里的 dataclass/typing 取 __module__ 依赖登记
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
-                mods.append((fp.name, mod, False, fp))
             except Exception as e:
                 errors.append("%s 装载失败：%s: %s"
                               % (fp.name, type(e).__name__, e))
-    for src, mod, builtin, path in mods:
-        inst = _load_one(src, mod, errors)
-        if inst is None:
-            continue
+                continue
+            inst = _load_one(fp.name, mod, errors)
+            if inst is not None:
+                loaded.append((fp, inst))
+    loaded.sort(key=lambda fi: (fi[1].MANIFEST.get("order", 100),
+                                fi[1].MANIFEST["id"]))
+    for fp, inst in loaded:
         pid = inst.MANIFEST["id"]
         if pid in plugins:
-            errors.append("%s：id %s 与已装载插件重复，已跳过" % (src, pid))
+            errors.append("%s：id %s 与已装载插件重复，已跳过"
+                          % (fp.name, pid))
             continue
         m = inst.MANIFEST
         # 配置键命名空间跨插件唯一：configKey/别名/slotKey 任一撞键都会让
@@ -236,10 +240,10 @@ def load_plugins():
                 break
         if clash is not None:
             errors.append("%s：configKey/slotKey 与插件 %s 冲突，已跳过"
-                          % (src, clash.MANIFEST["id"]))
+                          % (fp.name, clash.MANIFEST["id"]))
             continue
         plugins[pid] = inst
-        _SOURCE[pid] = (builtin, str(path) if path is not None else None)
+        _FILES[pid] = str(fp.resolve())
     return plugins, errors
 
 
@@ -277,7 +281,7 @@ def build_routes(plugins):
         for n in range(m["slots"]["from"], m["slots"]["to"] + 1):
             claim(slot_note, n, pid, "槽位音符")
     # 跨类撞号：同一音符既是移调键又是槽位键 / 同一 CC 既是移调又是预载。
-    # 派发优先级固定（移调先判），后者静默不可达——逐条报错让设置页可见
+    # 派发优先级固定（移调先判），后者静默不可达——逐条报错让乐器页可见
     for n in sorted(set(shift_note) & set(slot_note)):
         errors.append("音符 %d 同时声明为移调键与槽位键（%s/%s），按移调优先"
                       % (n, shift_note[n][0], slot_note[n]))
@@ -289,18 +293,16 @@ def build_routes(plugins):
 
 
 def public_defs(plugins):
-    """前端渲染契约：每台琴的显示名 / 端口 / 槽位音域 / 移调卡 / 预载号。"""
+    """前端渲染契约：名称/文件/端口/槽位音域/移调卡/预载号/卡片行。"""
     out = []
     for pid, p in plugins.items():
         m = p.MANIFEST
         sh = m.get("shift") or {}
         ports = m.get("ports") or {}
-        builtin, src = _SOURCE.get(pid, (True, None))
         out.append({
             "id": pid,
             "name": str(m.get("name") or pid),
-            "source": "builtin" if builtin else "file",
-            "file": pathlib.Path(src).name if src else None,
+            "file": pathlib.Path(_FILES[pid]).name if pid in _FILES else None,
             "ports": {"in": bool(ports.get("in", True)),
                       "out": bool(ports.get("out", True))},
             "slots": [m["slots"]["from"], m["slots"]["to"]],
@@ -311,8 +313,8 @@ def public_defs(plugins):
                                  sorted(sh["notes"].items())]}
                       if sh.get("cc") is not None else None),
             "preload": (m.get("preload") or {}).get("cc"),
-            # 插件自述的卡片行（统一规范：label/value 文本）；缺省=None，
-            # 前端回落宿主生成的音区/移调/预载行（兼容旧外部插件）
+            # 插件自述卡片行（恰好 CARD_ROWS 行 label/value）；缺省=None，
+            # 前端回落宿主生成的 4 行（兼容旧插件）
             "card": ([{"label": r["label"], "value": r["value"]}
                       for r in m["card"]] if m.get("card") else None),
         })

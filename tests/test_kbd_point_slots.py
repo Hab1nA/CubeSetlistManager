@@ -4,7 +4,7 @@ import json
 
 import kbd_auto
 import _inst_helpers as _inst
-from instruments import juno_ds88 as juno_p
+from plugins import juno_ds88 as juno_p
 
 LEGACY = juno_p.MANIFEST["legacyNotes"]
 import points
