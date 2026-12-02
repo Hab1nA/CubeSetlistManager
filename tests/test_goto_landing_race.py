@@ -17,6 +17,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import advance
 import points
 import setlist_gui
+import _inst_helpers as _inst
 
 
 class _FakeMtc:
@@ -46,7 +47,7 @@ def _app(tmp_path):
             {"id": 2, "name": "P2", "start": 30.0, "end": 60.0}]}},
         pl_keys=["pt:L#1", "pt:L#2"], end_beh=["", ""], cur=0,
         cur_song_path=str(cpr), cur_point_id=1,
-        slots={}, ax_slots={},
+        insts=_inst.make_insts(),
         _load_lock=threading.Lock(), calls=queue.Queue(),
         watch=advance.AdvanceWatch(on_finished=lambda: None),
         mtc=_FakeMtc(), mmc_out=7,
@@ -57,6 +58,7 @@ def _app(tmp_path):
     app._reseed_landed = lambda start: setlist_gui.App._reseed_landed(app, start)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     app._goto_send = lambda start, label: None
     app._transport_state = lambda: "stopped"
     app._cur_point_entry = lambda: setlist_gui.App._cur_point_entry(app)

@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cpr_meta
 import hotspot
+import instruments
 import kbd_auto
 import mr_deploy
 import obs_ctrl
@@ -1677,6 +1678,15 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == "/kbd/record":
             self._run_on_app(lambda: None,
                              result_fn=self.server.app._kbd_record_poll_web)
+        elif path == "/instruments":
+            # 乐器插件面（设置页卡）：声明清单 + 装载错误 + 外部插件目录。
+            # 纯内存快照，HTTP 线程直出（不碰 Tk）
+            app = self.server.app
+            defs = getattr(app, "_inst_defs", None)
+            self._json(200, {"defs": defs() if defs else [],
+                             "errors": list(getattr(app, "_inst_errors",
+                                                    []) or []),
+                             "dir": str(instruments.user_dir())})
         elif path == "/state":
             snap = getattr(self.server.app, "_web_snap", None) or {}
             self._json(200, snap)
@@ -1836,15 +1846,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: app._set_video_mode(note, mode))
 
     def _h_shift(self, body, _ip):
-        """键盘页移调卡点击：inst=juno|ax，delta=±1 半音/±12 八度步进，
-        0=归零；执行在 Tk 线程。"""
+        """乐器页移调卡点击：inst=乐器插件 id（juno/ax/外部插件），
+        delta=±1 半音/±12 八度步进，0=归零；执行在 Tk 线程。"""
         app = self.server.app
         inst, delta = body.get("inst"), body.get("delta")
+        insts = getattr(app, "insts", None) or {}
         # bool 是 int 子类：True 会被当成 1 步进，显式拒
-        if inst not in ("juno", "ax") or isinstance(delta, bool) \
+        if not isinstance(inst, str) or inst not in insts \
+                or isinstance(delta, bool) \
                 or not isinstance(delta, int) \
                 or delta not in (-12, -1, 0, 1, 12):
-            self._json(400, {"error": "参数应为 inst(juno/ax) 与 "
+            self._json(400, {"error": "参数应为 inst(已装载乐器) 与 "
                                       "delta(-12/-1/0/1/12)"})
             return
         self._run_on_app(lambda: app._shift_step(inst, delta))
@@ -2100,18 +2112,28 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_kbd_set(self, body, _ip):
         self._run_on_app(lambda: self.server.app._kbd_apply_web(body))
 
+    def _def_inst(self, app, body):
+        """载荷缺 inst：取注册表首个乐器（前端恒带；兼容旧客户端）。"""
+        inst = body.get("inst")
+        if isinstance(inst, str) and inst:
+            return inst
+        insts = getattr(app, "insts", None) or {}
+        return next(iter(insts), "")
+
     def _h_kbd_test(self, body, _ip):
         note = body.get("note")
         if isinstance(note, bool) or not isinstance(note, int):
             self._json(400, {"error": "note 应为整数"})
             return
-        self._run_on_app(lambda: self.server.app._kbd_test_web(
-            str(body.get("inst") or "juno"), note,
+        app = self.server.app
+        self._run_on_app(lambda: app._kbd_test_web(
+            self._def_inst(app, body), note,
             song_key=body.get("songKey") or None))
 
     def _h_slot_set(self, body, _ip):
-        self._run_on_app(lambda: self.server.app._slots_save_web(
-            str(body.get("inst") or "juno"), body.get("slots") or {},
+        app = self.server.app
+        self._run_on_app(lambda: app._slots_save_web(
+            self._def_inst(app, body), body.get("slots") or {},
             song_key=body.get("songKey") or None))
 
     def _h_checkpath(self, body, ip):
@@ -2150,8 +2172,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_kbd_record(self, body, _ip):
         """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。"""
-        self._run_on_app(lambda: self.server.app._kbd_record_web(
-            str(body.get("inst") or "juno"), stop=bool(body.get("stop"))))
+        app = self.server.app
+        self._run_on_app(lambda: app._kbd_record_web(
+            self._def_inst(app, body), stop=bool(body.get("stop"))))
 
     def _h_pedal(self, body, ip):
         """平板转发的踩钉事件包（远程踩钉冗余路）：有线踏板接平板 → APP

@@ -19,6 +19,8 @@ import cpr_meta
 import daw_ctrl
 import hotspot
 import kbd_auto
+from instruments import ax09_lucina as ax_p
+from instruments import juno_ds88 as juno_p
 import midi_ble
 import midi_bridge as mb
 import obs_ctrl
@@ -1597,34 +1599,34 @@ def test_kbd_auto():
     # 模式推断（官方 Bank Map：85=Performance→PERFORM，其余含 GM 组→PATCH）
     # GM 组不进 GM 模式：GM Patch/鼓本质是 patch 组，进 GM 模式反被模板
     # Performance 默认音色顶掉 BS/PC（2026-11-19 真机翻案）
-    assert kbd_auto.mode_for_msb(85) == 1
-    assert kbd_auto.mode_for_msb(87) == 0
-    assert kbd_auto.mode_for_msb(121) == 0
-    assert kbd_auto.mode_for_msb(63) == 0
-    assert kbd_auto.mode_for_msb(120) == 0
-    assert kbd_auto.mode_for_msb(None) is None
+    assert juno_p.mode_for_msb(85) == 1
+    assert juno_p.mode_for_msb(87) == 0
+    assert juno_p.mode_for_msb(121) == 0
+    assert juno_p.mode_for_msb(63) == 0
+    assert juno_p.mode_for_msb(120) == 0
+    assert juno_p.mode_for_msb(None) is None
 
     # 模式 SysEx：F0 41 dev 00 00 3A 12 01 00 00 00 mode ck F7（校验和实测值）
     for mode, ck in ((0, 0x7F), (1, 0x7E), (2, 0x7D), (3, 0x7C), (4, 0x7B)):
-        sx = kbd_auto.mode_sysex(mode)
+        sx = juno_p.mode_sysex(mode)
         assert len(sx) == 14 and sx[0] == 0xF0 and sx[-1] == 0xF7
         assert sx[7:11] == bytes([0x01, 0x00, 0x00, 0x00])
         assert sx[11] == mode and sx[12] == ck
 
     # 序列路由：Performance 组走 perfCh(16→状态字节 BF/CF)，Patch 组走 patchCh(1→B0/C0)
     cfg = dict(patchCh=1, perfCh=16, deviceId=0x10)
-    m85 = kbd_auto.switch_msgs({"msb": 85, "lsb": 64, "pc": 3}, cfg)
+    m85 = juno_p.switch_msgs({"msb": 85, "lsb": 64, "pc": 3}, cfg)
     assert m85[0][0] == "long" and m85[0][1][12] == 0x7E        # PERFORM SysEx
     assert m85[1][1] == (0xBF | 85 << 16)                       # CC0 在 16 通道
     assert m85[2][1] == (0xBF | 32 << 8 | 64 << 16)             # CC32
     assert m85[3][1] == 0xCF | 3 << 8                           # PC 在 16 通道
-    m87 = kbd_auto.switch_msgs({"msb": 87, "lsb": 73, "pc": 0}, cfg)
+    m87 = juno_p.switch_msgs({"msb": 87, "lsb": 73, "pc": 0}, cfg)
     assert m87[0][1][12] == 0x7F                                # PATCH SysEx
     assert m87[3][1] == 0xC0                                    # PC 在 1 通道
-    m121 = kbd_auto.switch_msgs({"msb": 121, "lsb": 1, "pc": 80}, cfg)
+    m121 = juno_p.switch_msgs({"msb": 121, "lsb": 1, "pc": 80}, cfg)
     assert m121[0][1][12] == 0x7F          # GM 组同 PATCH SysEx，不进 GM 模式
     assert m121[3][1] == 0xC0 | 80 << 8    # PC 在 1 通道（patchCh）
-    mpc = kbd_auto.switch_msgs({"pc": 7}, cfg)                  # 纯 PC：无 SysEx
+    mpc = juno_p.switch_msgs({"pc": 7}, cfg)                  # 纯 PC：无 SysEx
     assert len(mpc) == 1 and mpc[0][1] == 0xC0 | 7 << 8
 
     # 捕获配对：BS 先到；PC 持续覆盖（持续录制语义），停止时保存最后一个
@@ -1662,11 +1664,11 @@ def test_kbd_auto():
         assert "keyboard_automation.json" in os.listdir(d)
 
     # 展示
-    assert kbd_auto.describe_slot({"msb": 85, "lsb": 64, "pc": 3}) == \
+    assert juno_p.describe({"msb": 85, "lsb": 64, "pc": 3}) == \
         "PERF PRST:004"
-    assert kbd_auto.describe_slot({"msb": 93, "pc": 4}) == "EXP:0005"
-    assert kbd_auto.describe_slot({"msb": 0, "pc": 0}) == "GM:0001"
-    assert kbd_auto.describe_slot(None) == "未设置"
+    assert juno_p.describe({"msb": 93, "pc": 4}) == "EXP:0005"
+    assert juno_p.describe({"msb": 0, "pc": 0}) == "GM:0001"
+    assert juno_p.describe(None) == "未设置"
     assert kbd_auto.note_name(60) == "C3" and kbd_auto.note_name(69) == "A3"
     assert kbd_auto.note_name(72) == "C4" and kbd_auto.note_name(84) == "C5"
     assert kbd_auto.note_name(102) == "F#6"
@@ -1710,7 +1712,7 @@ def test_kbd_auto():
     assert [e[2] for e in es] == [0, 0, 1]
     assert kbd_auto.device_entries([]) == []
     # 默认值带 dev=0：旧 config 无此键时单设备行为不变
-    assert kbd_auto.DEFAULT_JUNO["dev"] == 0 and kbd_auto.DEFAULT_AX["dev"] == 0
+    assert juno_p.MANIFEST["defaults"]["dev"] == 0 and ax_p.MANIFEST["defaults"]["dev"] == 0
 
     # 踩钉学习候选按琴口位次精确排除（同名盒世界按名排除会连同名真踩钉
     # 口一起误伤）：kb_ports=(inHint, dev) 在同一次枚举内经 pick_hit
@@ -2003,12 +2005,13 @@ def test_midi_ble():
     midi_ble.out_devices = lambda: [("SWD2", "JUNO-DS（BLE）")]
     midi_ble.open_out = lambda dev_id, timeout=None: (_BleOut(), None)
     try:
-        cfg = dict(kbd_auto.DEFAULT_JUNO, outHint="JUNO-DS（BLE）")
-        err = kbd_auto.send_slot({"msb": 87, "lsb": 0, "pc": 3}, cfg)
+        cfg = dict(juno_p.MANIFEST["defaults"], outHint="JUNO-DS（BLE）")
+        err = kbd_auto.send_slot(
+            cfg, juno_p.switch_msgs({"msb": 87, "lsb": 0, "pc": 3}, cfg))
         assert err is None
         assert [e[0] for e in sent] == ["long", "short", "short", "short",
                                         "close"]
-        assert sent[0][1] == kbd_auto.mode_sysex(0, cfg["deviceId"])
+        assert sent[0][1] == juno_p.mode_sysex(0, cfg["deviceId"])
         assert sent[1] == ("short", 0xB0 | 0 | 87 << 16)
         assert sent[2] == ("short", 0xB0 | 0 | 32 << 8)
         assert sent[3] == ("short", 0xC0 | 0 | 3 << 8)
@@ -2051,11 +2054,12 @@ def test_midi_ble():
     mb.close_out = lambda h: closed.append(h)
     mb._winmm = fw
     try:
-        cfg = dict(kbd_auto.DEFAULT_JUNO, outHint="JUNO-DS")
-        err = kbd_auto.send_slot({"msb": 87, "lsb": 0, "pc": 3}, cfg)
+        cfg = dict(juno_p.MANIFEST["defaults"], outHint="JUNO-DS")
+        err = kbd_auto.send_slot(
+            cfg, juno_p.switch_msgs({"msb": 87, "lsb": 0, "pc": 3}, cfg))
         assert err is None
         assert fw.shorts == [0xB0 | 87 << 16, 0xB0 | 32 << 8, 0xC0 | 3 << 8]
-        assert fw.longs == [kbd_auto.mode_sysex(0, cfg["deviceId"])]
+        assert fw.longs == [juno_p.mode_sysex(0, cfg["deviceId"])]
         assert closed == [7]
     finally:
         mb._out_devices = orig_mo
@@ -3781,33 +3785,33 @@ def test_switch_msgs_for_matrix():
     模式只发 PC、跨模式必重发 BS（CC0/CC32 只作用于当前模式）、纯 PC
     槽位不动记账、AX 无 SysEx、未知 MSB 无模式 SysEx。"""
     cfg = dict(patchCh=1, perfCh=16, deviceId=0x10)
-    ax = dict(ch=3, ax=True)
+    ax = dict(ch=3)
     slot = {"msb": 87, "lsb": 0, "pc": 5}
-    m, b, md = kbd_auto.switch_msgs_for(slot, cfg, None, None)
+    m, b, md = juno_p.switch_msgs_for(slot, cfg, None, None)
     assert [(k, p) for k, p, _ in m] == \
-        [(k, p) for k, p, _ in kbd_auto.switch_msgs(slot, cfg)]
+        [(k, p) for k, p, _ in juno_p.switch_msgs(slot, cfg)]
     assert b == (87, 0, 0) and md == 0
-    m2, b2, md2 = kbd_auto.switch_msgs_for(slot, cfg, b, md)
+    m2, b2, md2 = juno_p.switch_msgs_for(slot, cfg, b, md)
     assert m2 == [("short", 0xC0 | 5 << 8, 0)] and b2 == b and md2 == 0
     # 跨模式：即使 bank 元组相同也必发 BS（Performance 组走 perfCh=16）
-    m3, b3, md3 = kbd_auto.switch_msgs_for({"msb": 85, "lsb": 64, "pc": 3},
+    m3, b3, md3 = juno_p.switch_msgs_for({"msb": 85, "lsb": 64, "pc": 3},
                                             cfg, b, md)
     assert [k for k, _, _ in m3] == ["long", "short", "short", "short"]
     assert m3[1][1] == 0xBF | 85 << 16
     assert md3 == 1 and b3 == (85, 64, 15)
     # 纯 PC 槽位：不动 bank/模式记账
-    mp, bp, mdp = kbd_auto.switch_msgs_for({"pc": 7}, cfg, b3, md3)
+    mp, bp, mdp = juno_p.switch_msgs_for({"pc": 7}, cfg, b3, md3)
     assert mp == [("short", 0xC0 | 7 << 8, 0)] and bp == b3 and mdp == 1
     # AX：无 SysEx、模式记账透传、同 bank 裁剪
-    ma, ba, mda = kbd_auto.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 15},
+    ma, ba, mda = ax_p.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 15},
                                            ax, None, None)
     assert [k for k, _, _ in ma] == ["short", "short", "short"]
     assert mda is None and ba == (87, 1, 2)
-    ma2, ba2, _ = kbd_auto.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 16},
+    ma2, ba2, _ = ax_p.switch_msgs_for({"msb": 87, "lsb": 1, "pc": 16},
                                            ax, ba, None)
     assert ma2 == [("short", 0xC0 | 2 | 16 << 8, 0)] and ba2 == ba
     # 未知 MSB：无模式 SysEx，mode 记账沿用
-    mu, _, mdu = kbd_auto.switch_msgs_for({"msb": 99, "lsb": 0, "pc": 1},
+    mu, _, mdu = juno_p.switch_msgs_for({"msb": 99, "lsb": 0, "pc": 1},
                                           cfg, None, 0)
     assert [k for k, _, _ in mu] == ["short", "short", "short"] and mdu == 0
 
@@ -3831,24 +3835,24 @@ def test_send_slot_keep(monkeypatch):
     cfg = dict(outHint="JUNO", dev=0)
     msgs = [("short", 0xC0 | 5 << 8, 0)]
     keep = {}
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep) is None
     assert opened == [0] and closed == []      # 复用：只开一次，不关
     devs[:] = [(1, "JUNO X")]                  # 热拔重插：设备号漂移
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep) is None
     assert opened == [0, 1] and closed == [0]   # 弃旧开新
     devs[:] = []                               # 输出口消失
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep)
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep)
     assert closed == [0, 1] and not keep        # 常驻句柄弃（防死句柄复用）
     # BLE 分支：先持 winmm 句柄再回落 BLE → winmm 句柄让位
     devs[:] = [(2, "JUNO X")]
     keep2 = {}
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep2) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep2) is None
     ble = []
     monkeypatch.setattr(kbd_auto, "_send_slot_ble",
                         lambda d, m: ble.append(d) or None)
     devs[:] = [("ble-1", "JUNO BLE")]
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep2) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep2) is None
     assert ble == ["ble-1"] and closed == [0, 1, 2] and not keep2
     # 句柄 0 合法：两次发送只开一次（真值判会把 0 当空反复重开）
     devs[:] = [(2, "JUNO X")]
@@ -3856,8 +3860,8 @@ def test_send_slot_keep(monkeypatch):
     monkeypatch.setattr(mb, "open_out", lambda idx: (opened.append(idx)
                                                      or 0, None))
     keep3 = {}
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3) is None
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep3) is None
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep3) is None
     assert opened == [2] and keep3["h"] == 0
     # 发送失败：常驻句柄弃
     class _Bad:
@@ -3866,15 +3870,15 @@ def test_send_slot_keep(monkeypatch):
             return 5
 
     monkeypatch.setattr(mb, "_winmm", _Bad())
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs, keep=keep3)
+    assert kbd_auto.send_slot(cfg, msgs, keep=keep3)
     assert not keep3 and closed[-1] == 0
     # keep=None：原一次性语义（每次开-关）
     opened.clear()
     monkeypatch.setattr(mb, "open_out", lambda idx: (opened.append(idx)
                                                      or idx, None))
     monkeypatch.setattr(mb, "_winmm", _W())
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs) is None
-    assert kbd_auto.send_slot(None, cfg, msgs=msgs) is None
+    assert kbd_auto.send_slot(cfg, msgs) is None
+    assert kbd_auto.send_slot(cfg, msgs) is None
     assert opened == [2, 2] and closed[-2:] == [2, 2]
 
 

@@ -115,6 +115,17 @@ try:
         "dt:!!document.getElementById('dt-body'),"
         "logCard:!!document.getElementById('logcard')&&"
         "!!document.getElementById('logcard').closest('#p-console')}")
+    expect = int(os.environ.get("SMOKE_INSTS", "2"))
+    checks["inst-defs"] = js(
+        "const r=await fetch('/instruments');const d=await r.json();"
+        "return (d.defs||[]).length===%d && (d.errors||[]).length===0"
+        % expect)
+    checks["inst-ui"] = js(
+        "document.querySelector('.b-kbd').click();"
+        "return document.querySelectorAll('#inst-ports .card').length===%d"
+        " && document.querySelectorAll('#inst-shift-cols .shift-col').length"
+        "===%d && document.querySelectorAll('#inst-counts span').length===%d"
+        % (expect, expect, expect))
     checks["errs"] = js("return window.__errs||[]")
     ws.close()
     bad = [k for k, v in checks.items()

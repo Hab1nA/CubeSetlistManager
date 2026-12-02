@@ -18,8 +18,18 @@ import obs_ctrl
 import pedal
 import setlist_gui as sg
 import web_remote
+from instruments import ax09_lucina as ax_p
+from instruments import juno_ds88 as juno_p
 
 _LOOPBACK = "127.0.0.1"
+
+
+def _rt(mod):
+    plugin = mod.Instrument()
+    return kbd_auto.InstRuntime(plugin,
+                                dict(plugin.MANIFEST["defaults"]))
+
+
 
 
 class _Q:
@@ -834,8 +844,7 @@ class _PedalApp:
         self._pedal_learn_start_err = None
         self._pedal_learn_start_t = 0.0
         self.calls = _SyncCalls()
-        self.jcfg = dict(kbd_auto.DEFAULT_JUNO)
-        self.axcfg = dict(kbd_auto.DEFAULT_AX)
+        self.insts = {r.id: r for r in (_rt(juno_p), _rt(ax_p))}
         self._persist_config = lambda **k: None
         self.q = _Q()
 
@@ -974,35 +983,38 @@ def test_pedal_learn_async_start():
 
 def test_kbd_web_song_slots_and_validation(tmp_path):
     """D1/D5：songKey 定向保存任意曲、装载曲热更新、MSB/LSB 校验、
-    脏缓存失效。"""
+    脏缓存失效（缓存形状=按乐器的字典）。"""
     import kbd_auto
     a_cpr = tmp_path / "a.cpr"
     a_cpr.write_text("", encoding="utf-8")
     b_cpr = tmp_path / "b.cpr"
     b_cpr.write_text("", encoding="utf-8")
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
     fake = types.SimpleNamespace(
         by_key={"A/歌一": {"key": "A/歌一", "team": "A", "name": "歌一",
                            "path": str(a_cpr)},
                 "B/歌二": {"key": "B/歌二", "team": "B", "name": "歌二",
                            "path": str(b_cpr)}},
-        cur_song_path=str(a_cpr), slots={}, ax_slots={}, cur_point_id=None,
+        insts={"juno": juno_rt, "ax": ax_rt},
+        cur_song_path=str(a_cpr), cur_point_id=None,
         _load_lock=threading.Lock(), _kbd_song_key=lambda: "A/歌一")
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
-    fake._kbd_song_cache = {"B/歌二": ({}, {})}
+    fake._kbd_song_cache = {"B/歌二": {"juno": {}, "ax": {}}}
     # 未装载目标曲也能保存（song_key 定向）
     assert sg.App._slots_save_web(
         fake, "ax", {"84": {"pc": 5, "msb": 87}}, song_key="B/歌二") is None
     loaded = kbd_auto.load_slots(str(b_cpr), "ax")
     assert loaded[84]["msb"] == 87
-    assert fake.ax_slots == {}            # 非装载曲：live 映射不动
+    assert ax_rt.slots == {}              # 非装载曲：live 映射不动
     # 脏缓存=半边原位更新（权威数据直接回写）：下次 GET 不再走 loading 往返
-    assert fake._kbd_song_cache["B/歌二"] == ({}, {84: {"pc": 5, "msb": 87}})
+    assert fake._kbd_song_cache["B/歌二"] == {
+        "juno": {}, "ax": {84: {"pc": 5, "msb": 87}}}
     # 装载曲保存：热更新 live
     assert sg.App._slots_save_web(
         fake, "juno", {"72": {"pc": 63}}, song_key="A/歌一") is None
-    assert fake.slots == {72: {"pc": 63}}
+    assert juno_rt.slots == {72: {"pc": 63}}
     assert kbd_auto.load_slots(str(a_cpr))[72]["pc"] == 63
     # D5 校验：PC/MSB/LSB 越界拒绝
     for bad in ({"72": {"pc": 128}}, {"72": {"pc": 5, "msb": 128}},
@@ -1012,6 +1024,8 @@ def test_kbd_web_song_slots_and_validation(tmp_path):
                                   song_key="X/不在库") == "曲目不在素材库"
     # 装载曲缺省路径（song_key=None）沿用旧行为
     assert sg.App._slots_save_web(fake, "juno", {}) is None
+    # 未知乐器 id：明确报错（外部插件被删后的陈旧前端）
+    assert sg.App._slots_save_web(fake, "ghost", {}) == "未知乐器：ghost"
 
 
 def test_kbd_test_web_song_key(tmp_path, monkeypatch):
@@ -1032,15 +1046,15 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
             self.sent.append(slot)
 
     sw = _Sw()
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    juno_rt.slots = {72: {"pc": 63}}
+    juno_rt.switcher = sw
     fake = types.SimpleNamespace(
         by_key={"B/歌二": {"key": "B/歌二", "team": "B", "name": "歌二",
                            "path": str(b_cpr)}},
-        cur_song_path=str(a_cpr), slots={72: {"pc": 63}}, ax_slots={},
-        cur_point_id=None,
-        switcher=sw, ax_switcher=None, _kbd_song_key=lambda: None,
-        _load_lock=threading.Lock(),
-        jcfg=dict(kbd_auto.DEFAULT_JUNO),
-        axcfg=dict(kbd_auto.DEFAULT_AX))
+        insts={"juno": juno_rt, "ax": ax_rt},
+        cur_song_path=str(a_cpr), cur_point_id=None,
+        _kbd_song_key=lambda: None, _load_lock=threading.Lock())
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
@@ -1059,20 +1073,32 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
                                             song_key="B/歌二")
     assert "不在素材库" in sg.App._kbd_test_web(fake, "juno", 72,
                                                 song_key="X/无")
+    # 未知乐器：明确报错
+    assert "未知乐器" in sg.App._kbd_test_web(fake, "ghost", 72)
 
 
 def test_kbd_record_and_get_shape():
-    """D3/D4：录制会话启动/停止；/kbd GET 附 ports/portStatus/songs/
-    editSong/lastResult。"""
+    """D3/D4：录制会话启动/停止；/kbd GET 附 defs/insts/ports/portStatus/
+    songs/editSong/lastResult；editSong.slots 按乐器 id 字典。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
     fake = types.SimpleNamespace(
-        jcfg=dict(kbd_auto.DEFAULT_JUNO), axcfg=dict(kbd_auto.DEFAULT_AX),
-        juno_shift=0, ax_shift=0, cur_song_path=None, by_key={}, songs=[],
-        slots={}, ax_slots={}, _kb_last="待机", _kbd_cap=None,
+        insts={"juno": juno_rt, "ax": ax_rt},
+        plugins={"juno": juno_rt.plugin, "ax": ax_rt.plugin},
+        _inst_errors=[], cur_song_path=None, by_key={}, songs=[],
+        _kb_last="待机", _kbd_cap=None,
         cur_point_id=None, _lib_view=lambda: [])
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
-    fake.jcfg["inHint"] = "不存在的测试口XYZ"   # 确定性：端口必不在场
+    fake._load_inst_slots = lambda p, pt=None: {"juno": {}, "ax": {}}
+    fake._inst_defs = lambda: [
+        {"id": "juno", "name": "JUNO DS-88", "ports": {"in": True,
+                                                       "out": True},
+         "slots": [72, 81], "shift": None, "preload": 18},
+        {"id": "ax", "name": "AX-09 Lucina", "ports": {"in": True,
+                                                       "out": True},
+         "slots": [84, 89], "shift": None, "preload": 19}]
+    juno_rt.cfg["inHint"] = "不存在的测试口XYZ"   # 确定性：端口必不在场
     fake._kbd_song_key = lambda: None
     # 启动（端口不存在→报错）；停止（无会话→幂等）
     err = sg.App._kbd_record_web(fake, "juno")
@@ -1088,18 +1114,20 @@ def test_kbd_record_and_get_shape():
     assert poll["active"] and poll["slot"]["desc"] == "USER:0506"
     # GET shape（pick_hit/device_entries 为纯函数，端口枚举在本机跑）
     out = sg.App._kbd_get_web(fake)
-    for k in ("ports", "portStatus", "songs", "editSong", "lastResult",
-              "songKey"):
+    for k in ("defs", "insts", "ports", "portStatus", "songs", "editSong",
+              "lastResult", "songKey"):
         assert k in out, k
     assert set(out["ports"]) == {"in", "out"}
-    assert set(out["portStatus"]) == {"junoIn", "junoOut", "axIn", "axOut"}
+    assert set(out["portStatus"]) == {"juno", "ax"}
+    assert set(out["portStatus"]["juno"]) == {"in", "out"}
+    assert set(out["insts"]["juno"]) == {"in", "out", "inDev", "outDev",
+                                         "shift", "count"}
     # pt: 间接 key 且无定位点定义（本桩无 points）：空壳编辑面不装载；
     # 真实 App 的 pt key 经 _kbd_edit_target 解析到点粒度段
     fake.by_key = {"A/歌一": {"name": "歌一", "path": "/p/a.cpr",
                               "team": "A", "key": "A/歌一"}}
     out = sg.App._kbd_get_web(fake, song_key="pt:A#1")
-    assert out["editSong"] == {"key": None, "loading": False,
-                               "slots": {}, "axSlots": {}}
+    assert out["editSong"] == {"key": None, "loading": False, "slots": {}}
     out = sg.App._kbd_get_web(fake, song_key="A/歌一")
     assert out["editSong"]["key"] == "A/歌一" and out["editSong"]["loading"]
 
@@ -1254,11 +1282,11 @@ def test_state_snapshot_daw_alive():
 
 
 def test_panic_quiet_msgs_covers_all_channels():
-    """全停静音序列：JUNO 覆盖 patchCh/perfCh 双通道、AX 走 ch；每通道
-    CC123→CC64=0→CC120；通道字节 0 基。"""
+    """全停静音序列（插件提供）：JUNO 覆盖 patchCh/perfCh 双通道、AX 走
+    ch；每通道 CC123→CC64=0→CC120；通道字节 0 基。"""
     juno = {"patchCh": 1, "perfCh": 16, "ch": 1}
     ax = {"ch": 5}
-    out = sg.panic_quiet_msgs(juno, ax)
+    out = juno_p.Instrument().panic_msgs(juno)         + ax_p.Instrument().panic_msgs(ax)
     short = [m for k, m, _g in out if k == "short"]
     # JUNO 双通道 + AX 单通道，各 3 条
     assert len(out) == 9 and len(short) == 9

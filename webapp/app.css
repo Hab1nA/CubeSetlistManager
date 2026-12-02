@@ -634,22 +634,27 @@ input.invalid { border-color: var(--err) !important; }
 #p-pedal { padding-bottom: 84px; }   /* 页脚 sticky 条预留，与 kbd/vj/settings 一致 */
 
 /* ---- 键盘页 ---- */
-/* 状态卡：当前曲音色配置一对大数字 + 最近切换，替代散乱 pill 行 */
-.stat-pair { display: flex; gap: var(--s6); margin-top: var(--s1); }
+/* 状态卡：当前曲音色配置 → 每件乐器一对大数字（插件数不限，横向放不下
+   整体换行，乐器名不在词中断行）+ 最近切换 */
+.stat-pair { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s6);
+  margin-top: var(--s1); }
 .stat-pair span { display: flex; align-items: baseline; gap: 4px;
+  white-space: nowrap;
   font-size: var(--f-lg); font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .stat-pair span.has b { color: var(--ok); }
 .stat-pair i { font-style: normal; font-size: var(--f-xs);
-  color: var(--dim); font-weight: 400; }
+  color: var(--dim); font-weight: 400; white-space: nowrap; }
 .cards2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 
 .card .field { margin-bottom: var(--s2); }
 .card .field:last-child { margin-bottom: 0; }
 .slotcard { margin-top: 14px; }   /* 下距由 page-foot margin 主导 */
-/* 全局移调：两琴两列，列内音符卡与 VJ 触发槽位同款（.slot.vj-cell 复用，
-   hover 动画/键帽/字号全部一致） */
-.shift-cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s4); }
+/* 全局移调：每台乐器一列（插件数不限，宽屏一排、窄屏自动换行），列内
+   音符卡与 VJ 触发槽位同款（.slot.vj-cell 复用，hover 动画/键帽/字号一致） */
+.shift-cols { display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--s4); }
 .shift-col { min-width: 0; }
 /* 列头：乐器名 · 当前移调 · 归零。当前值常驻右对齐（位置固定不跳）；非零用
    警示色=非默认值（与时长「手动黄」同语义），原调走暗色不抢眼。

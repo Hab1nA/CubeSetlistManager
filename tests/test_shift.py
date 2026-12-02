@@ -17,7 +17,10 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import kbd_auto
+import instruments
 import setlist_gui as sg
+from instruments import ax09_lucina as ax_p
+from instruments import juno_ds88 as juno_p
 import web_remote
 
 LOOP = "127.0.0.1"
@@ -29,57 +32,78 @@ class _Q(list):
 
 class _Sw:
     """假收发器：记提交；on_done 按 submit_err 同步回调（None=发送成功）。
-    真收发器在发送线程回调，这里同步回调即可覆盖记账逻辑（回滚/确认）。"""
+    真收发器在发送线程回调，这里同步回调即可覆盖记账逻辑（回滚/确认）。
+    submit_msgs 是移调/静音公共入口：why 含「移调」的按半音数解码记入
+    shifts（与旧 submit_shift 断言同形），其余只记 raw（全停静音等）。"""
 
     def __init__(self, submit_err=None):
-        self.shifts, self.msgs, self.bumps = [], [], 0
+        self.shifts, self.raw, self.bumps = [], [], 0
         self.submit_err = submit_err
 
     def _done(self, on_done):
         if on_done:
             on_done(self.submit_err)
 
-    def submit_shift(self, total, why="", quiet=False, on_done=None):
-        self.shifts.append((total, quiet))
+    def submit_msgs(self, msgs, why="", quiet=False, on_done=None):
+        self.raw.append(msgs)
+        if "移调" in why:
+            self.shifts.append((_shift_of(msgs), quiet))
         self._done(on_done)
 
-    def submit_msgs(self, msgs, why="", quiet=False, on_done=None):
-        self.msgs.append(msgs)
-        self._done(on_done)
+    @property
+    def msgs(self):
+        return self.raw
+
+    def submit(self, slot, why=""):
+        if not hasattr(self, "submitted"):
+            self.submitted = []
+        self.submitted.append(slot)
 
     def bump(self):
         self.bumps += 1
 
 
-def _app(monkeypatch=None):
-    """桩 App：给了 monkeypatch 就把 out_present 接到桩的 _port_ok（默认
-    在场）；不给则调用方自己 patch。"""
+def _shift_of(msgs):
+    """从插件消息序列反解移调半音数（JUNO=单条 SysEx 的 mm 字节、
+    AX=末条弯音钉位）；测试断言用。"""
+    if msgs and msgs[0][0] == "long":
+        return msgs[0][1][6] - 0x40
+    last = msgs[-1][1]
+    v = (last >> 8 & 0x7F) | ((last >> 16 & 0x7F) << 7)
+    return round(v / 8192 * 12) - 12
+
+
+def _app(monkeypatch=None, plugins=None):
+    """桩 App：乐器注册表（默认内置两件）+ 各一棵假收发器。给了
+    monkeypatch 就把 out_present 接到桩的 _port_ok（默认在场）。"""
+    plugins = plugins or (juno_p, ax_p)
     app = types.SimpleNamespace()
     app.q = _Q()
     app.ctrl = None
     app.mtc = None                    # _adopt 位置感知（段采纳）触及
-    app.juno_shift = 0
-    app.ax_shift = 0
-    app._juno_shift_at = 0.0
-    app._ax_shift_at = 0.0
-    app.jcfg = dict(kbd_auto.DEFAULT_JUNO)
-    app.axcfg = dict(kbd_auto.DEFAULT_AX)
-    app.switcher, app.ax_switcher = _Sw(), _Sw()
-    app.slots, app.ax_slots = {}, {}
+    app.insts = {}
+    for mod in plugins:
+        plugin = mod.Instrument()
+        rt = kbd_auto.InstRuntime(plugin, dict(plugin.MANIFEST["defaults"]))
+        rt.switcher = _Sw()
+        app.insts[rt.id] = rt
+    app.plugins = {pid: rt.plugin for pid, rt in app.insts.items()}
+    app._inst_routes, _errs = instruments.build_routes(app.plugins)
     app.cur_song_path = "/p1"
     app.cur_point_id = None
     app.cur = 0
     app.port = None                # _vj_cancel_transaction：无 C2 口=无操作
     app._load_lock = threading.Lock()
     app._load_gen = 0
-    app._shift_ack = {"juno": 0, "ax": 0}
+    app._kb_warned, app._pre_warned = set(), set()
     app._port_ok = True            # out_present 的桩开关（缺端口用例改 False）
     # SimpleNamespace 无类方法解析：显式绑定真实现（test_manual_adopt 同款）
-    for name in ("_juno_shift_set", "_ax_shift_set", "_shift_reset",
+    for name in ("_inst", "_load_inst_slots", "_clear_inst_slots",
+                 "_bump_switchers", "_shift_set", "_shift_reset",
                  "_shift_step", "_shift_plan", "_shift_reachable",
                  "_shift_undo", "_shift_mark_ok", "_shift_report_blocked",
-                 "_shift_report_done", "_on_kb_result",
-                 "_vj_cancel_transaction"):
+                 "_shift_report_done", "_on_kb_result", "_on_kb_msg",
+                 "_kb_preload", "_vj_cancel_transaction"):
         app.__dict__[name] = (lambda *a, _n=name, **kw:
                               getattr(sg.App, _n)(app, *a, **kw))
     if monkeypatch is not None:
@@ -99,7 +123,7 @@ def _note(app, note, on=True):
 
 def _aged(app):
     """上次发出时刻拨到限流窗之前。"""
-    app._juno_shift_at = time.monotonic() - sg.SHIFT_RESEND_SEC - 0.01
+    app.insts["juno"].shift_at = time.monotonic() - sg.SHIFT_RESEND_SEC - 0.01
 
 
 @pytest.fixture(autouse=True)
@@ -112,11 +136,23 @@ def _ports_present(monkeypatch):
 # ---- 纯换算 ----
 
 def test_cc_shift_mapping():
-    assert kbd_auto.cc_shift(kbd_auto.JUNO_SHIFT_CC, 64) == ("juno", 0)
-    assert kbd_auto.cc_shift(kbd_auto.JUNO_SHIFT_CC, 78) == ("juno", 14)
-    assert kbd_auto.cc_shift(kbd_auto.AX_SHIFT_CC, 52) == ("ax", -12)
-    assert kbd_auto.cc_shift(64, 66) is None            # 延音等他人控制器
-    assert kbd_auto.cc_shift(16, 127) == ("juno", 63)   # 只换算，钳位在调用方
+    """CC/音符路由由插件声明生成；绝对值换算在 App 层（d2-64，钳在计划层）。"""
+    routes, errs = instruments.build_routes(
+        {"juno": juno_p.Instrument(), "ax": ax_p.Instrument()})
+    assert not errs
+    assert routes["cc_shift"] == {16: "juno", 17: "ax"}
+    assert routes["preload"] == {18: "juno", 19: "ax"}
+    assert routes["shift_note"][48] == ("juno", -1)
+    assert routes["shift_note"][56] == ("ax", 12)
+    assert routes["slot_note"][72] == "juno"
+    assert routes["slot_note"][89] == "ax"
+    app = _app()
+    _cc(app, 16, 127)                                  # 越界由计划层钳 ±24
+    assert app.insts["juno"].shift == 24
+    _cc(app, 17, 0)
+    assert app.insts["ax"].shift == -12
+    _cc(app, 64, 66)                                   # 延音等他人控制器：丢弃
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (24, -12)
 
 
 # ---- 控制器直设：绝对值；旧音符仍是增量 ----
@@ -124,53 +160,53 @@ def test_cc_shift_mapping():
 def test_cc_sets_absolute_value():
     app = _app()
     _cc(app, 16, 66)
-    assert app.juno_shift == 2 and app.switcher.shifts == [(2, False)]
+    assert app.insts["juno"].shift == 2 and app.insts["juno"].switcher.shifts == [(2, False)]
     _cc(app, 16, 64)                                   # 段尾写回 64=归零
-    assert app.juno_shift == 0 and app.switcher.shifts[-1] == (0, False)
+    assert app.insts["juno"].shift == 0 and app.insts["juno"].switcher.shifts[-1] == (0, False)
     _cc(app, 16, 127)                                  # 越界钳位
-    assert app.juno_shift == 24
+    assert app.insts["juno"].shift == 24
     _cc(app, 16, 0)
-    assert app.juno_shift == -24
-    assert app.ax_shift == 0 and app.ax_switcher.msgs == []
+    assert app.insts["juno"].shift == -24
+    assert app.insts["ax"].shift == 0 and app.insts["ax"].switcher.msgs == []
 
 
 def test_cc_channel_ignored_and_other_cc_dropped():
     app = _app()
     _cc(app, 16, 70, ch=5)                             # 通道不参与（同音符口径）
-    assert app.juno_shift == 6
+    assert app.insts["juno"].shift == 6
     _cc(app, 64, 127)                                  # 非移调控制器：丢弃
     _cc(app, 1, 100)
-    assert app.juno_shift == 6 and len(app.switcher.shifts) == 1
+    assert app.insts["juno"].shift == 6 and len(app.insts["juno"].switcher.shifts) == 1
 
 
 def test_legacy_notes_still_delta_on_top_of_cc():
     app = _app()
     _cc(app, 16, 70)                                   # 控制器设底：+6
     _note(app, 49)                                     # C#2 升半音
-    assert app.juno_shift == 7
+    assert app.insts["juno"].shift == 7
     _note(app, 48)                                     # C2 降半音
-    assert app.juno_shift == 6
+    assert app.insts["juno"].shift == 6
     _note(app, 51)                                     # D#2 升八度
-    assert app.juno_shift == 18
+    assert app.insts["juno"].shift == 18
     _note(app, 50)                                     # D2 降八度
-    assert app.juno_shift == 6
+    assert app.insts["juno"].shift == 6
     _note(app, 49, on=False)                           # 音符抬起不触发
-    assert app.juno_shift == 6 and len(app.switcher.shifts) == 5
-    assert [t for t, _q in app.switcher.shifts] == [6, 7, 6, 18, 6]
-    assert not any(q for _t, q in app.switcher.shifts)  # 变值从不静默
+    assert app.insts["juno"].shift == 6 and len(app.insts["juno"].switcher.shifts) == 5
+    assert [t for t, _q in app.insts["juno"].switcher.shifts] == [6, 7, 6, 18, 6]
+    assert not any(q for _t, q in app.insts["juno"].switcher.shifts)  # 变值从不静默
 
 
 def test_ax_cc_clamps_and_uses_bend_sequence():
     app = _app()
     _cc(app, 17, 52)
-    assert app.ax_shift == -12
+    assert app.insts["ax"].shift == -12
     _cc(app, 17, 127)
-    assert app.ax_shift == 12
+    assert app.insts["ax"].shift == 12
     _note(app, 54)                                     # F#2 升半音：顶在 +12
-    assert app.ax_shift == 12
-    assert app.ax_switcher.msgs == [kbd_auto.ax_shift_msgs(-12, 1),
-                                    kbd_auto.ax_shift_msgs(12, 1)]
-    assert app.juno_shift == 0
+    assert app.insts["ax"].shift == 12
+    assert app.insts["ax"].switcher.msgs == [ax_p.shift_msgs(-12, 1),
+                                    ax_p.shift_msgs(12, 1)]
+    assert app.insts["juno"].shift == 0
 
 
 def test_cc_not_gated_by_busy_but_notes_are():
@@ -178,9 +214,9 @@ def test_cc_not_gated_by_busy_but_notes_are():
     app = _app()
     app.ctrl = types.SimpleNamespace(busy=True)
     _cc(app, 16, 67)
-    assert app.juno_shift == 3
+    assert app.insts["juno"].shift == 3
     _note(app, 49)
-    assert app.juno_shift == 3
+    assert app.insts["juno"].shift == 3
     assert any("切歌中，忽略移调音符" in m for m in app.q)
 
 
@@ -190,15 +226,15 @@ def test_juno_same_value_resend_throttled_and_quiet():
     app = _app()
     _cc(app, 16, 66)
     _cc(app, 16, 66)                                   # 拖光标连发：窗内丢弃
-    assert app.switcher.shifts == [(2, False)]
+    assert app.insts["juno"].switcher.shifts == [(2, False)]
     _aged(app)
     _cc(app, 16, 66)                                   # 窗外：静默重发（自愈通道）
-    assert app.switcher.shifts == [(2, False), (2, True)]
+    assert app.insts["juno"].switcher.shifts == [(2, False), (2, True)]
     assert not any("全局移调" in m for m in app.q)       # 不走日志队列
     _cc(app, 16, 68)
-    assert app.switcher.shifts[-1] == (4, False)
+    assert app.insts["juno"].switcher.shifts[-1] == (4, False)
     _cc(app, 16, 66)                                   # 变回：值变了，不限流
-    assert app.switcher.shifts[-1] == (2, False)
+    assert app.insts["juno"].switcher.shifts[-1] == (2, False)
 
 
 def test_ax_same_value_skipped():
@@ -208,9 +244,9 @@ def test_ax_same_value_skipped():
     _cc(app, 17, 70)
     _aged(app)
     _cc(app, 17, 70)
-    assert len(app.ax_switcher.msgs) == 1
+    assert len(app.insts["ax"].switcher.msgs) == 1
     _cc(app, 17, 64)
-    assert len(app.ax_switcher.msgs) == 2
+    assert len(app.insts["ax"].switcher.msgs) == 2
 
 
 def test_original_pitch_explicit_send_heals_stuck_keyboard(monkeypatch):
@@ -221,19 +257,19 @@ def test_original_pitch_explicit_send_heals_stuck_keyboard(monkeypatch):
     # JUNO：值已是 0 仍要发（限流窗外；同值=静默重发，不刷日志）
     _aged(app)
     _cc(app, 16, 64)
-    assert app.switcher.shifts == [(0, True)]
+    assert app.insts["juno"].switcher.shifts == [(0, True)]
     # AX：同上（限流窗外）
-    app._ax_shift_at = time.monotonic() - sg.SHIFT_RESEND_SEC - 0.01
+    app.insts["ax"].shift_at = time.monotonic() - sg.SHIFT_RESEND_SEC - 0.01
     _cc(app, 17, 64)
-    assert len(app.ax_switcher.msgs) == 1
+    assert len(app.insts["ax"].switcher.msgs) == 1
     # 归零钮（delta=0）在已是 0 时同样重发 = 琴上被手动改过的兜底
     _aged(app)
     sg.App._shift_step(app, "juno", 0)
-    assert app.switcher.shifts[-1] == (0, True)
+    assert app.insts["juno"].switcher.shifts[-1] == (0, True)
     # 限流窗内连拖光标仍被吃掉（弯音序列不许堵音色队列）
-    app._ax_shift_at = time.monotonic()
+    app.insts["ax"].shift_at = time.monotonic()
     _cc(app, 17, 64)
-    assert len(app.ax_switcher.msgs) == 1
+    assert len(app.insts["ax"].switcher.msgs) == 1
 
 
 def test_switcher_absent_does_not_accumulate(monkeypatch):
@@ -241,21 +277,21 @@ def test_switcher_absent_does_not_accumulate(monkeypatch):
     会一路加到最大值而琴上毫无反应）；接上后按时间线重来。"""
     app = _app()
     monkeypatch.setattr(kbd_auto, "out_present", lambda cfg: False)
-    app.switcher = None
+    app.insts["juno"].switcher = None
     _cc(app, 16, 66)
-    assert app.juno_shift == 0                         # 失败不累计
+    assert app.insts["juno"].shift == 0                         # 失败不累计
     # 用户可见：卡上失败短句（旧实现只进日志=界面全静默，用户以为没反应）
     assert app._kb_last == ("JUNO 全局移调 +2 半音失败："
                             "输出端口未接，移调未发送")
     _cc(app, 16, 66)                                   # 连点：值仍不动
-    assert app.juno_shift == 0
+    assert app.insts["juno"].shift == 0
     # 网页点击路径另返回错误串（→ /shift 400 → 前端 toast）
     assert sg.App._shift_step(app, "juno", 1) == sg.ui_text.SHIFT_NO_OUTPUT
-    app.switcher = _Sw()                               # 端口接上了：按时间线落地
+    app.insts["juno"].switcher = _Sw()                               # 端口接上了：按时间线落地
     monkeypatch.setattr(kbd_auto, "out_present", lambda cfg: True)
     _cc(app, 16, 66)
-    assert app.juno_shift == 2
-    assert app.switcher.shifts == [(2, False)]
+    assert app.insts["juno"].shift == 2
+    assert app.insts["juno"].switcher.shifts == [(2, False)]
     assert sg.App._shift_step(app, "juno", 1) is None   # 通了就不再报错
 
 
@@ -264,30 +300,30 @@ def test_unreachable_reset_still_clears(monkeypatch):
     可见地说明（不是静默）——文案说明「已清零，接上后按时间线重来」，
     不能只说「输出端口未接」（看不出值到底改没改）。"""
     app = _app()
-    app.juno_shift = 5
-    app._shift_ack["juno"] = 5
+    app.insts["juno"].shift = 5
+    app.insts["juno"].shift_ack = 5
     monkeypatch.setattr(kbd_auto, "out_present", lambda cfg: False)
     sg.App._shift_reset(app)
-    assert app.juno_shift == 0 and app._shift_ack["juno"] == 0
+    assert app.insts["juno"].shift == 0 and app.insts["juno"].shift_ack == 0
     assert app._kb_last == ("已发送：JUNO 移调归零（%s）"
                             % sg.ui_text.SHIFT_RESET_UNREACHED)
     assert "已清零" in app._kb_last
-    assert app.switcher.shifts == []
+    assert app.insts["juno"].switcher.shifts == []
 
 
 def test_send_failure_rolls_back(monkeypatch):
     """预检通过但发送失败（运行中拔口）：回滚到上次确认成功的值，不累计。"""
     app = _app()
     _cc(app, 16, 66)                                   # +2 成功
-    assert (app.juno_shift, app._shift_ack["juno"]) == (2, 2)
-    app.switcher.submit_err = "未找到含「JUNO」的 MIDI 输出端口"
-    app.switcher.shifts.clear()
+    assert (app.insts["juno"].shift, app.insts["juno"].shift_ack) == (2, 2)
+    app.insts["juno"].switcher.submit_err = "未找到含「JUNO」的 MIDI 输出端口"
+    app.insts["juno"].switcher.shifts.clear()
     _cc(app, 16, 68)                                   # 想 +4，发送失败
-    assert app.juno_shift == 2                         # 回到确认值，不是 4
-    assert app.switcher.shifts == [(4, False)]
-    app.switcher.submit_err = None
+    assert app.insts["juno"].shift == 2                         # 回到确认值，不是 4
+    assert app.insts["juno"].switcher.shifts == [(4, False)]
+    app.insts["juno"].switcher.submit_err = None
     _cc(app, 16, 66)                                   # 恢复后再改：正常
-    assert app.juno_shift == 2
+    assert app.insts["juno"].shift == 2
 
 
 # ---- 归零 ----
@@ -295,29 +331,29 @@ def test_send_failure_rolls_back(monkeypatch):
 def test_shift_reset_only_sends_when_nonzero():
     app = _app()
     sg.App._shift_reset(app)                           # 两琴都是 0：零发包
-    assert app.switcher.shifts == [] and app.ax_switcher.msgs == []
-    app.juno_shift, app.ax_shift = 7, 5
+    assert app.insts["juno"].switcher.shifts == [] and app.insts["ax"].switcher.msgs == []
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
     sg.App._shift_reset(app)
-    assert (app.juno_shift, app.ax_shift) == (0, 0)
-    assert app.switcher.shifts == [(0, False)]
-    assert app.ax_switcher.msgs == [kbd_auto.ax_shift_msgs(0, 1)]
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (0, 0)
+    assert app.insts["juno"].switcher.shifts == [(0, False)]
+    assert app.insts["ax"].switcher.msgs == [ax_p.shift_msgs(0, 1)]
 
 
 def test_switch_done_resets_before_goto(monkeypatch):
     """跨工程切换：移调归零在 GOTO 之前发出——Cubase 追补 CC16/17 会随
     GOTO 到达，归零排在后面会把新值盖回 0（切歌后琴停在旧移调）。"""
     monkeypatch.setattr(sg.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, legacy=None: {})
     app = _app(monkeypatch)
     order = []
-    app.juno_shift, app.ax_shift = 7, 5
-    orig_shift = app.switcher.submit_shift
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
+    orig_shift = app.insts["juno"].switcher.submit_msgs
 
-    def shift_send(total, why="", quiet=False, on_done=None):
-        order.append(("shift", total))
-        orig_shift(total, why, quiet, on_done)
+    def shift_send(msgs, why="", quiet=False, on_done=None):
+        order.append(("shift", _shift_of(msgs)))
+        orig_shift(msgs, why, quiet, on_done)
 
-    app.switcher.submit_shift = shift_send
+    app.insts["juno"].switcher.submit_msgs = shift_send
     app._goto_send = lambda start, label: order.append(("goto", start))
     app._reseed_landed = lambda pos: None
     app.mtc = None
@@ -339,33 +375,33 @@ def test_switch_done_resets_before_goto(monkeypatch):
     sg.App._switch_done(app, "S")
     assert ("shift", 0) in order and ("goto", 10.0) in order
     assert order.index(("shift", 0)) < order.index(("goto", 10.0))
-    assert (app.juno_shift, app.ax_shift) == (0, 0)
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (0, 0)
 
 
 def test_finish_switch_common_does_not_repeat_reset(monkeypatch):
     """收尾公共段不再补归零：归零已在 _switch_done 开头、GOTO 之前发出，
     重复发会把 Cubase 刚追补的新歌移调值盖回 0。"""
     monkeypatch.setattr(sg.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, legacy=None: {})
     app = _app(monkeypatch)
-    app.juno_shift, app.ax_shift = 2, 1      # 模拟 Cubase 已追补新歌的值
+    app.insts["juno"].shift, app.insts["ax"].shift = 2, 1      # 模拟 Cubase 已追补新歌的值
     sg.App._finish_switch_common(
         app, {"path": "/p2", "song_name": "S", "point": None}, False)
-    assert (app.juno_shift, app.ax_shift) == (2, 1)
-    assert app.switcher.shifts == []
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (2, 1)
+    assert app.insts["juno"].switcher.shifts == []
     assert app.cur_song_path == "/p2"
 
 
 def test_reload_entry_slots_never_resets(monkeypatch):
     """同工程定位点跳转/对位只重装槽位：移调不动。"""
     monkeypatch.setattr(sg.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, legacy=None: {})
     app = _app(monkeypatch)
-    app.juno_shift, app.ax_shift = 7, 5
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
     sg.App._reload_entry_slots(app, {"path": "/p1", "point": None})
-    assert (app.juno_shift, app.ax_shift) == (7, 5)
-    assert app.switcher.shifts == [] and app.ax_switcher.msgs == []
-    assert app.switcher.bumps == 1
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (7, 5)
+    assert app.insts["juno"].switcher.shifts == [] and app.insts["ax"].switcher.msgs == []
+    assert app.insts["juno"].switcher.bumps == 1
 
 
 def _adopt_app():
@@ -383,21 +419,21 @@ def _adopt_app():
 
 def test_adopt_resets_only_when_project_changed():
     app = _adopt_app()
-    app.juno_shift = 4
+    app.insts["juno"].shift = 4
     sg.App._adopt(app, "Y", True)                      # 人工在 DAW 开了别的工程
-    assert app.loaded == ["b"] and app.juno_shift == 0
-    assert app.switcher.shifts == [(0, False)]
+    assert app.loaded == ["b"] and app.insts["juno"].shift == 0
+    assert app.insts["juno"].switcher.shifts == [(0, False)]
 
     app = _adopt_app()                                 # 工程没变、播放列表被编辑
-    app.juno_shift = 4
+    app.insts["juno"].shift = 4
     sg.App._adopt(app, "Y", False)
-    assert app.loaded == ["b"] and app.juno_shift == 4
-    assert app.switcher.shifts == []
+    assert app.loaded == ["b"] and app.insts["juno"].shift == 4
+    assert app.insts["juno"].switcher.shifts == []
 
     app = _adopt_app()                                 # 开了歌单外的工程：游离也归零
-    app.juno_shift = 4
+    app.insts["juno"].shift = 4
     sg.App._adopt(app, "Z", True)
-    assert app.loaded == [] and app.cur is None and app.juno_shift == 0
+    assert app.loaded == [] and app.cur is None and app.insts["juno"].shift == 0
 
 
 def _panic_app():
@@ -426,10 +462,10 @@ def _wait(cond):
 
 def test_panic_resets_shift():
     app = _panic_app()
-    app.juno_shift, app.ax_shift = 7, 5
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
     sg.App._panic(app)
-    assert _wait(lambda: app.juno_shift == 0 and app.ax_shift == 0)
-    assert app.switcher.shifts == [(0, False)]
+    assert _wait(lambda: app.insts["juno"].shift == 0 and app.insts["ax"].shift == 0)
+    assert app.insts["juno"].switcher.shifts == [(0, False)]
 
 
 def test_panic_keeps_shift_when_transport_state_unknown():
@@ -437,12 +473,12 @@ def test_panic_keeps_shift_when_transport_state_unknown():
     没开时码的工程全停时可能真在播，归零=演出中把两琴掰回原调。"""
     app = _panic_app()
     app.ever = False                       # 从未收到过 QF
-    app.juno_shift, app.ax_shift = 7, 5
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
     sg.App._panic(app)
-    assert _wait(lambda: bool(app.switcher.msgs))   # 静音序列已发=线程跑完
+    assert _wait(lambda: bool(app.insts["juno"].switcher.msgs))   # 静音序列已发=线程跑完
     time.sleep(0.05)
-    assert app.juno_shift == 7 and app.ax_shift == 5
-    assert app.switcher.shifts == []
+    assert app.insts["juno"].shift == 7 and app.insts["ax"].shift == 5
+    assert app.insts["juno"].switcher.shifts == []
 
 
 def test_panic_cancels_c2_before_quiet_window():
@@ -472,9 +508,9 @@ def test_panic_cancels_c2_before_quiet_window():
 def test_panic_keeps_shift_if_transport_restarted():
     """全停后 2 秒内核验窗内用户重新起播：段内移调是应有状态，不得归零。"""
     app = _panic_app()
-    app.juno_shift, app.ax_shift = 7, 5
+    app.insts["juno"].shift, app.insts["ax"].shift = 7, 5
     live_after_quiet = False
-    orig = app.ax_switcher.submit_msgs
+    orig = app.insts["ax"].switcher.submit_msgs
 
     def quiet_then_live(msgs, why="", quiet=False):
         nonlocal live_after_quiet
@@ -482,28 +518,32 @@ def test_panic_keeps_shift_if_transport_restarted():
         live_after_quiet = True                   # 静音序列发完=走带已恢复
         app.live = True
 
-    app.ax_switcher.submit_msgs = quiet_then_live
+    app.insts["ax"].switcher.submit_msgs = quiet_then_live
     sg.App._panic(app)
     assert _wait(lambda: live_after_quiet)
     time.sleep(0.2)
-    assert (app.juno_shift, app.ax_shift) == (7, 5)
-    assert app.switcher.shifts == []
+    assert (app.insts["juno"].shift, app.insts["ax"].shift) == (7, 5)
+    assert app.insts["juno"].switcher.shifts == []
 
 
 # ---- 发送器：静默重发 ----
 
 def test_tone_switcher_quiet_resend(monkeypatch):
     logs, results, ret = [], [], {"v": None}
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append,
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append,
                                on_result=lambda d, e: results.append((d, e)))
     monkeypatch.setattr(kbd_auto, "send_slot", lambda *a, **kw: ret["v"])
     try:
-        sw.submit_shift(2, why="JUNO 全局移调 +2 半音", quiet=True)   # 静默成功
-        sw.submit_shift(3, why="JUNO 全局移调 +3 半音")                # 变值照常
+        sw.submit_msgs(juno_p.shift_msgs(2),
+                       why="JUNO 全局移调 +2 半音", quiet=True)   # 静默成功
+        sw.submit_msgs(juno_p.shift_msgs(3),
+                       why="JUNO 全局移调 +3 半音")                # 变值照常
         assert _wait(lambda: len(results) >= 1)   # 前两单已消费（FIFO）
         assert logs == ["JUNO 全局移调 +3 半音"]    # 静默成功那单无痕
         ret["v"] = "端口没了"
-        sw.submit_shift(3, why="JUNO 全局移调 +3 半音", quiet=True)   # 静默失败必报
+        sw.submit_msgs(juno_p.shift_msgs(3),
+                       why="JUNO 全局移调 +3 半音", quiet=True)   # 静默失败必报
         assert _wait(lambda: len(results) >= 2)
         assert logs == ["JUNO 全局移调 +3 半音",
                         "JUNO 全局移调 +3 半音失败：端口没了"]
@@ -517,11 +557,12 @@ def test_tone_switcher_survives_malformed_item(monkeypatch):
     """队列里混进非 3 元组的项：解包在 try 外，此前一个畸形项就让发送线程
     永久死亡（此后音色/移调全哑且零日志）。现在跳过并继续消费。"""
     logs = []
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append)
     monkeypatch.setattr(kbd_auto, "send_slot", lambda *a, **kw: None)
     try:
         sw._q.put(((0.0, None), "quit-marker"))
-        sw.submit_shift(2, why="t-after-malformed")
+        sw.submit_msgs(juno_p.shift_msgs(2), why="t-after-malformed")
         assert _wait(lambda: logs == ["t-after-malformed"])
     finally:
         sw.stop()
@@ -563,12 +604,13 @@ def test_port_missing_failure_keeps_card_short_log_full(monkeypatch):
                         lambda: [(0, "Loop A"), (1, "Loop B")])
     app = _app(monkeypatch)
     logs = []
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append,
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append,
                                on_result=lambda d, e: sg.App._on_kb_result(
                                    app, d, e))
     try:
-        app.switcher = sw
-        app.juno_shift, app._shift_ack["juno"] = 0, 0
+        app.insts["juno"].switcher = sw
+        app.insts["juno"].shift, app.insts["juno"].shift_ack = 0, 0
         # all_out_devices 只列「Loop」，配置却要「JUNO」：预检放行由 autouse
         # fixture 给，发送器实际找不到口=走失败路径（等价运行中拔口）
         sg.App._shift_step(app, "juno", 1)
@@ -578,7 +620,7 @@ def test_port_missing_failure_keeps_card_short_log_full(monkeypatch):
     assert logs == ["JUNO 全局移调 +1 半音失败：未找到含「JUNO」的 MIDI "
                     "输出端口；现有：Loop A、Loop B"]
     assert app._kb_last == "JUNO 全局移调 +1 半音失败：输出端口未找到"
-    assert app.juno_shift == 0                         # 失败不累计
+    assert app.insts["juno"].shift == 0                         # 失败不累计
 
 
 # ---- 网页步进 ----
@@ -586,19 +628,19 @@ def test_port_missing_failure_keeps_card_short_log_full(monkeypatch):
 def test_shift_step_direct():
     app = _app()
     assert sg.App._shift_step(app, "juno", 1) is None
-    assert app.juno_shift == 1
+    assert app.insts["juno"].shift == 1
     sg.App._shift_step(app, "juno", 12)
     sg.App._shift_step(app, "juno", -1)
-    assert app.juno_shift == 12
+    assert app.insts["juno"].shift == 12
     sg.App._shift_step(app, "juno", 0)                 # 归零
-    assert app.juno_shift == 0 and app.switcher.shifts[-1] == (0, False)
+    assert app.insts["juno"].shift == 0 and app.insts["juno"].switcher.shifts[-1] == (0, False)
     sg.App._shift_step(app, "ax", 12)
-    assert app.ax_shift == 12
+    assert app.insts["ax"].shift == 12
     sg.App._shift_step(app, "ax", 0)
-    assert app.ax_shift == 0 and len(app.ax_switcher.msgs) == 2
-    app.ax_switcher = None                             # 没配输出口：报错不记账
+    assert app.insts["ax"].shift == 0 and len(app.insts["ax"].switcher.msgs) == 2
+    app.insts["ax"].switcher = None                             # 没配输出口：报错不记账
     assert sg.App._shift_step(app, "ax", 1) == sg.ui_text.SHIFT_NO_OUTPUT
-    assert app.ax_shift == 0
+    assert app.insts["ax"].shift == 0
 
 
 def _drain(app):
@@ -636,21 +678,21 @@ def test_shift_endpoint():
     threading.Thread(target=_drain, args=(app,), daemon=True).start()
     try:
         code, body = _req(port, "/shift", {"inst": "juno", "delta": 1})
-        assert code == 200 and body["ok"] is True and app.juno_shift == 1
+        assert code == 200 and body["ok"] is True and app.insts["juno"].shift == 1
         code, _b = _req(port, "/shift", {"inst": "juno", "delta": 12})
-        assert code == 200 and app.juno_shift == 13
+        assert code == 200 and app.insts["juno"].shift == 13
         code, _b = _req(port, "/shift", {"inst": "ax", "delta": -12})
-        assert code == 200 and app.ax_shift == -12
+        assert code == 200 and app.insts["ax"].shift == -12
         code, _b = _req(port, "/shift", {"inst": "juno", "delta": 0})
-        assert code == 200 and app.juno_shift == 0
+        assert code == 200 and app.insts["juno"].shift == 0
         for bad in ({"inst": "x", "delta": 1}, {"inst": "juno", "delta": 2},
                     {"inst": "juno", "delta": True}, {"inst": "juno"},
                     {"inst": "juno", "delta": 1.0}, {"delta": 1},
                     {"note": 49, "on": True}):
             code, _b = _req(port, "/shift", bad)
             assert code == 400, bad
-        assert (app.juno_shift, app.ax_shift) == (0, -12)   # 非法载荷不动记账
-        app.ax_switcher = None
+        assert (app.insts["juno"].shift, app.insts["ax"].shift) == (0, -12)   # 非法载荷不动记账
+        app.insts["ax"].switcher = None
         code, body = _req(port, "/shift", {"inst": "ax", "delta": 1})
         assert code == 400 and body["error"] == sg.ui_text.SHIFT_NO_OUTPUT
     finally:
@@ -663,9 +705,10 @@ def test_preload_pipeline_and_trimmed_trigger(monkeypatch):
     """预载全链：模式未立不预载→全序列触发立模式→同 bank 预载幂等跳过→
     跨 bank 预载发 BS 落账→触发裁剪成单条 PC→bump 清账回全序列。"""
     logs, sent = [], []
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append)
     monkeypatch.setattr(kbd_auto, "send_slot",
-                        lambda slot, cfg, msgs=None, keep=None:
+                        lambda cfg, msgs, keep=None:
                         (sent.append(msgs) or None))
     slot = {"msb": 87, "lsb": 0, "pc": 5}
     slot2 = {"msb": 87, "lsb": 1, "pc": 6}
@@ -703,7 +746,8 @@ def test_preload_pipeline_and_trimmed_trigger(monkeypatch):
 def test_preload_failure_and_stale_generation(monkeypatch):
     """预载失败清账（琴上实况未知，下一触发全序列）+ 旧代际预载静默作废。"""
     logs, ret = [], {"err": None}
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append)
     monkeypatch.setattr(kbd_auto, "send_slot", lambda *a, **kw: ret["err"])
     try:
         sw._mode = 0                         # 直立模式（省一轮全序列）
@@ -736,11 +780,13 @@ def test_preload_exception_not_fires_stale_on_done(monkeypatch):
             raise RuntimeError("boom")
         return None
 
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append)
     monkeypatch.setattr(kbd_auto, "send_slot", flaky)
     try:
         sw._mode = 0                        # 预立模式：过模式门才到发送路径
-        sw.submit_shift(2, on_done=lambda err: fired.append(err))
+        sw.submit_msgs(juno_p.shift_msgs(2),
+                           on_done=lambda err: fired.append(err))
         sw.submit_preload({"msb": 87, "lsb": 0, "pc": 5}, "E4")
         assert _wait(lambda: calls["n"] >= 2)
         time.sleep(0.15)
@@ -762,7 +808,8 @@ def test_preload_exception_forgets_state(monkeypatch):
             raise RuntimeError("boom")
         return None
 
-    sw = kbd_auto.ToneSwitcher(dict(kbd_auto.DEFAULT_JUNO), logs.append)
+    sw = kbd_auto.ToneSwitcher(juno_p.Instrument(),
+                                   dict(juno_p.MANIFEST["defaults"]), logs.append)
     monkeypatch.setattr(kbd_auto, "send_slot", flaky)
     try:
         sw._mode = 0
@@ -783,8 +830,8 @@ def test_kb_preload_cc_end_to_end():
     app._kb_preload = (lambda inst, val:
                        sg.App._kb_preload(app, inst, val))
     sub = []
-    app.slots = {72: {"msb": 87, "lsb": 0, "pc": 5}}
-    app.switcher = types.SimpleNamespace(
+    app.insts["juno"].slots = {72: {"msb": 87, "lsb": 0, "pc": 5}}
+    app.insts["juno"].switcher = types.SimpleNamespace(
         submit_preload=lambda slot, why: sub.append((slot, why)))
     _cc(app, 18, 72)                        # ctrl=None：非切歌中，放行
     assert sub == [({"msb": 87, "lsb": 0, "pc": 5}, "C4")]
@@ -800,8 +847,8 @@ def test_kb_preload_cc_end_to_end():
     assert len(sub) == 1
     # AX：CC19 走 ax 槽位表/ax 收发器
     app.ctrl = None
-    app.ax_slots = {84: {"msb": 87, "lsb": 1, "pc": 3}}
-    app.ax_switcher = types.SimpleNamespace(
+    app.insts["ax"].slots = {84: {"msb": 87, "lsb": 1, "pc": 3}}
+    app.insts["ax"].switcher = types.SimpleNamespace(
         submit_preload=lambda slot, why: sub.append(("ax", slot, why)))
     _cc(app, 19, 84)
     assert sub[-1] == ("ax", {"msb": 87, "lsb": 1, "pc": 3},
