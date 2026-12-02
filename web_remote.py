@@ -1676,8 +1676,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._run_on_app(lambda: None, result_fn=lambda:
                              self.server.app._kbd_get_web(song_key))
         elif path == "/kbd/record":
-            self._run_on_app(lambda: None,
-                             result_fn=self.server.app._kbd_record_poll_web)
+            # 纯内存读（录制会话快照）：HTTP 线程直出。轮询 300ms 一拍
+            # 不再经 Tk 排队（主线程忙时轮询被顺延）
+            try:
+                self._json(200, self.server.app._kbd_record_poll_web())
+            except Exception as e:
+                self._json(500, {"error": _err(e)})
         elif path == "/instruments":
             # 乐器插件面（乐器页栏）：声明清单 + 装载错误 + 插件目录。
             # 纯内存快照，HTTP 线程直出（不碰 Tk）
@@ -2207,10 +2211,21 @@ class _Handler(BaseHTTPRequestHandler):
         self._ok()
 
     def _h_kbd_record(self, body, _ip):
-        """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。"""
+        """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。
+        不走 Tk 线程：midiInOpen 在设备未连/口被占时实测阻塞 3s+（run_io
+        超时窗），旧路把整个主线程（走带轮询/界面）一起冻住；这里在 HTTP
+        线程等，前端录制定格态不受影响。"""
         app = self.server.app
-        self._run_on_app(lambda: app._kbd_record_web(
-            self._def_inst(app, body), stop=bool(body.get("stop"))))
+        try:
+            r = app._kbd_record_web(
+                self._def_inst(app, body), stop=bool(body.get("stop")))
+        except Exception as e:
+            self._json(400, {"error": _err(e)})
+            return
+        if r:
+            self._json(400, {"error": r})
+        else:
+            self._ok()
 
     def _h_pedal(self, body, ip):
         """平板转发的踩钉事件包（远程踩钉冗余路）：有线踏板接平板 → APP

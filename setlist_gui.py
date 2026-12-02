@@ -56,6 +56,10 @@ TX_NAMES = {"play": "播放", "pause": "暂停", "resume": "继续",
 # 点击）、切歌收尾线程与全停线程（归零）。「读现值→算新值→写回→提交」不加锁
 # 时两写者交错，琴上终态会与软件记账对不上
 _SHIFT_LOCK = threading.Lock()
+# 录制会话开关串行化：/kbdrecord 已移出 Tk 线程（midiInOpen 可阻塞 3s），
+# 换曲 stop 与在途 start 会在两个 HTTP 线程并发——不加锁时 stop 可能先
+# 执行、start 随后把会话（和输入口）重新挂上=换曲后录制口泄漏
+_KBD_REC_LOCK = threading.Lock()
 SHIFT_RESEND_SEC = 0.5      # JUNO 同值重发限流窗（Cubase 每次定位都补发同值）
 
 
@@ -795,6 +799,8 @@ class App:
         # 在 DAW 退出弹窗按了「取消」，不能把伺候它的 loopMIDI 抽走）；
         # 退净=关。必须放在「退出时关闭被控软件」行为之后——先关 DAW 再
         # 判定，否则 DAW 恒在运行，判定恒「留」无效。
+        # 2026-12-02 取证：终止 loopMIDI 会让本机蓝牙 A2DP 端点拔出约 24s；
+        # 用户拍板保留本判定、接受该瞬断代价（勿擅自改为「退出不杀」）。
         if not find_processes_by_prefix(self.facts["proc_prefix"]):
             close_loopmidi()
 
@@ -2817,9 +2823,10 @@ class App:
         return instruments.public_defs(self.plugins)
 
     def _kbd_get_web(self, song_key=None):
-        """/kbd 数据面：乐器清单（前端渲染契约）+ live 态（端口/移调/计数/
-        命中态）+ 曲目清单 + 槽位人话描述 + 最近一次切换结果。song_key
-        给定时返回该曲的映射（后台装载，首答 loading）。"""
+        """/kbd 数据面：乐器清单（前端渲染契约）+ live 态（移调/计数）+
+        槽位人话描述 + 最近一次切换结果。无 song_key 时另附端口候选/命中态
+        与曲目清单（乐器页用）；给定 song_key=详情视图（瘦身，端口枚举与
+        曲目清单都不查），返回该曲映射（后台装载，首答 loading）。"""
         loaded = self._kbd_song_key()
         insts = {}
         for pid, rt in self.insts.items():
@@ -2832,42 +2839,48 @@ class App:
         out = {"defs": self._inst_defs(),
                "insts": insts,
                "pluginErrors": list(self._inst_errors),
-               "songKey": loaded,
-               # 曲目选择器同编排页口径：启用定位点的工程展开为点条目
-               #（点的音色映射独立编辑，选裸条目无入口）
-               "songs": [{"key": s["key"], "team": s["team"],
-                          "name": s["name"]} for s in self._lib_view()],
-               "lastResult": self._kb_last}
-        # 端口候选（含同名序号）与各口命中态（✔/❌ 与「第N个」）。
-        # 3 秒快照缓存：乐器页/详情面板 1.5s 轮询不再每拍都在 Tk 线程
-        # 枚举 winmm/BLE 端口（枚举本身快，但别给演出中的主线程加压）
-        now = time.monotonic()
-        snap = getattr(self, "_kbd_ports_snap", None)
-        if snap and now - snap[0] < 3.0:
-            out["ports"], out["portStatus"] = snap[1], snap[2]
-        else:
-            ins = kbd_auto.all_in_devices()
-            outs = kbd_auto.all_out_devices()
+               "songKey": loaded}
+        # 端口候选（含同名序号）与各口命中态（✔/❌ 与「第N个」）+ 曲目
+        # 选择器清单 + 最近切换结果：只有乐器页/总览要。song_key 详情视图
+        # 不查端口——winmm/BLE 枚举在 Tk 线程最坏 1s，旧路让编排页每 1.5s
+        # 的详情轮询每 3s 陪跑一次枚举（用户实测选曲 1~2s 的冷峰来源）。
+        if song_key is None:
+            out["songs"] = [
+                # 曲目选择器同编排页口径：启用定位点的工程展开为点条目
+                #（点的音色映射独立编辑，选裸条目无入口）
+                {"key": s["key"], "team": s["team"], "name": s["name"]}
+                for s in self._lib_view()]
+            out["lastResult"] = self._kb_last
+            # 3 秒快照缓存：乐器页 1.5s 轮询不再每拍都在 Tk 线程枚举
+            # winmm/BLE 端口（枚举本身快，但别给演出中的主线程加压）
+            now = time.monotonic()
+            snap = getattr(self, "_kbd_ports_snap", None)
+            if snap and now - snap[0] < 3.0:
+                out["ports"], out["portStatus"] = snap[1], snap[2]
+            else:
+                ins = kbd_auto.all_in_devices()
+                outs = kbd_auto.all_out_devices()
 
-            def entries(devs):
-                return [{"label": l, "name": n, "dev": k} for l, n, k
-                        in kbd_auto.device_entries([n for _, n in devs])]
+                def entries(devs):
+                    return [{"label": l, "name": n, "dev": k} for l, n, k
+                            in kbd_auto.device_entries([n for _, n in devs])]
 
-            def side(devs, hint, dev):
-                hit = kbd_auto.pick_hit(devs, hint, dev)
-                if hit is None:
-                    return {"hit": False}
-                pos, total = kbd_auto.name_pos(devs, hit[1], hit[0])
-                return {"hit": True, "name": hit[1], "pos": pos, "total": total}
+                def side(devs, hint, dev):
+                    hit = kbd_auto.pick_hit(devs, hint, dev)
+                    if hit is None:
+                        return {"hit": False}
+                    pos, total = kbd_auto.name_pos(devs, hit[1], hit[0])
+                    return {"hit": True, "name": hit[1], "pos": pos,
+                            "total": total}
 
-            out["ports"] = {"in": entries(ins), "out": entries(outs)}
-            out["portStatus"] = {
-                pid: {"in": side(ins, rt.cfg.get("inHint", ""),
-                                 kbd_auto.in_dev(rt.cfg)),
-                      "out": side(outs, rt.cfg.get("outHint", ""),
-                                  rt.cfg.get("dev", 0))}
-                for pid, rt in self.insts.items()}
-            self._kbd_ports_snap = (now, out["ports"], out["portStatus"])
+                out["ports"] = {"in": entries(ins), "out": entries(outs)}
+                out["portStatus"] = {
+                    pid: {"in": side(ins, rt.cfg.get("inHint", ""),
+                                     kbd_auto.in_dev(rt.cfg)),
+                          "out": side(outs, rt.cfg.get("outHint", ""),
+                                      rt.cfg.get("dev", 0))}
+                    for pid, rt in self.insts.items()}
+                self._kbd_ports_snap = (now, out["ports"], out["portStatus"])
 
         def with_desc(slots, fn):
             return {str(n): dict(v, desc=fn(v))
@@ -2925,40 +2938,43 @@ class App:
 
     def _kbd_record_web(self, inst, stop=False):
         """录制（琴上捕获）：
-        输入口持续跟踪最近一次 BS/PC；stop 关口保留最后捕获值。"""
-        cap_old = getattr(self, "_kbd_cap", None)
-        if cap_old is not None:
-            try:
-                cap_old["port"].close()
-            except OSError:
-                pass
-        if stop:
+        输入口持续跟踪最近一次 BS/PC；stop 关口保留最后捕获值。
+        锁内整段执行（含端口打开）：stop 等在途 start 收口后再关，
+        与旧 Tk 串行语义一致（见 _KBD_REC_LOCK）。"""
+        with _KBD_REC_LOCK:
+            cap_old = getattr(self, "_kbd_cap", None)
             if cap_old is not None:
-                cap_old["closed"] = True
-            else:
+                try:
+                    cap_old["port"].close()
+                except OSError:
+                    pass
+            if stop:
+                if cap_old is not None:
+                    cap_old["closed"] = True
+                else:
+                    self._kbd_cap = None
+                # 录制=用户在真琴面板手切音色：琴上 bank/模式已被外部改动，
+                # 对应收发器记账作废（下一触发发全序列，不赌面板终态）
+                rt = self.insts.get(cap_old.get("inst")) if cap_old else None
+                sw = rt.switcher if rt is not None else None
+                if sw is not None and hasattr(sw, "reset"):
+                    sw.reset()
+                return None
+            rt = self.insts.get(inst)
+            if rt is None:
                 self._kbd_cap = None
-            # 录制=用户在真琴面板手切音色：琴上 bank/模式已被外部改动，
-            # 对应收发器记账作废（下一触发发全序列，不赌面板终态）
-            rt = self.insts.get(cap_old.get("inst")) if cap_old else None
-            sw = rt.switcher if rt is not None else None
-            if sw is not None and hasattr(sw, "reset"):
-                sw.reset()
+                return "未知乐器：%s" % inst
+            cfg = rt.cfg
+            cap = kbd_auto.SlotCapture()
+            try:
+                port = kbd_auto.RawMidiIn(cfg["inHint"], cap.feed,
+                                          dev=kbd_auto.in_dev(cfg))
+            except kbd_auto.PortNotFound as e:
+                self._kbd_cap = None
+                return str(e)
+            self._kbd_cap = {"inst": inst, "cap": cap, "port": port,
+                             "closed": False}
             return None
-        rt = self.insts.get(inst)
-        if rt is None:
-            self._kbd_cap = None
-            return "未知乐器：%s" % inst
-        cfg = rt.cfg
-        cap = kbd_auto.SlotCapture()
-        try:
-            port = kbd_auto.RawMidiIn(cfg["inHint"], cap.feed,
-                                      dev=kbd_auto.in_dev(cfg))
-        except kbd_auto.PortNotFound as e:
-            self._kbd_cap = None
-            return str(e)
-        self._kbd_cap = {"inst": inst, "cap": cap, "port": port,
-                         "closed": False}
-        return None
 
     def _kbd_record_poll_web(self):
         cap = getattr(self, "_kbd_cap", None)

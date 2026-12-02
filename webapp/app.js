@@ -1267,9 +1267,12 @@ function selectSong(rowKey, base, ptId, src) {
   if (recInst) stopRecord();     // 录制目标定格在开始时的曲，换选即弃
   if (plSel !== base) {
     plSel = base;
-    ptSel = null;
-    ptProj = null;              // 定位点半边同清：ptcmd 全以 ptProj 定向，
-                                // 停在旧曲上=对旧曲误写（时序红队 P1）
+    dtLoadingSince = 0;            // 新目标：快速自拉从 90ms 重新起步
+    // 点行选中即落目标：首个 /kbd 直接查点段。旧路先查宿主段=白跑一轮
+    // 装载，且旧响应晚到会闪「映射不可用」。点数据未到/点已删由
+    // editKey 的存活校验回落宿主（refreshPoints 随后仍会校正）
+    ptProj = ptId ? base : null;
+    ptSel = ptId || null;
     // 数据在途时先清面板；dataset.sig 必须一并清：否则差量守卫见
     // 「签名同」跳过重绘（探针 p1 实证）
     dtKbd = null;
@@ -1290,7 +1293,10 @@ function selectSong(rowKey, base, ptId, src) {
     refreshKbdDetail();
   } else {
     markPlSel();
-    if (ptSelPending !== null) refreshPoints();   // 同曲换点：进编辑
+    if (ptSelPending !== null) {   // 同曲换点：进编辑
+      dtLoadingSince = 0;          // 新点映射首次装载：快速自拉重新起步
+      refreshPoints();
+    }
   }
   // 播完行为卡随选中装载：即时读现缓存 + 拉最新（编辑中的未保存改动
   // 由 endBehDirty 拦下回填，防静默重置）
@@ -1384,7 +1390,7 @@ let ptProj = null, ptData = null, ptSel = null, ptCap = null;
 // 否则=宿主工程级；ptSel 悬空（点被删）自动回落宿主
 function editKey() {
   if (ptSel !== null && ptProj === plSel) {
-    const dd = ptData[ptProj];
+    const dd = ptData && ptData[ptProj];   // 选中瞬间点数据未到：回落宿主
     if (dd && dd.points.some(p => p.id === ptSel))
       return "pt:" + plSel + "#" + ptSel;
   }
@@ -2481,11 +2487,19 @@ async function cardRecord(div, inst, note) {
   if (recPend) return;                          // start 在途：不重入
   const key0 = editKey(), es0c = es;
   recPend = inst;
+  // 打开输入口可能慢（设备未连/口被占，实测 3s 级）：先给可见反馈，
+  // 失败/停止时清掉（节点可能被差量重绘换掉，写前查 isConnected）
+  const pendSub = div.querySelector(".s-sub");
+  if (pendSub) pendSub.textContent = "正在打开输入口…";
+  const clearPend = () => {
+    if (pendSub && div.isConnected) pendSub.textContent = "";
+  };
   post("/kbdrecord", {inst}).then(j => {
     recPend = null;
-    if (!j.ok) return;
+    if (!j.ok) { clearPend(); return; }
     if (editKey() !== key0) {                   // 在途窗口换曲/换点：即刻撤销
       post("/kbdrecord", {inst, stop: true});
+      clearPend();
       toast("录制已取消：目标曲已变化", "err");
       return;
     }
@@ -2640,6 +2654,20 @@ function buildInstSlotGrids(defs) {
     wrap.append(lb, g);
   });
 }
+// 映射装载中自拉：旧路只靠 1.5s 页轮询兜底（首答 loading 后的收尾
+// setTimeout 在提前 return 之后=死代码），用户实测每选一首等 1~2s。
+// 90ms 起步快速收口，1.5s 后放慢到 400ms，8s 放弃交给页轮询。
+let dtRetryTimer = 0, dtLoadingSince = 0;
+function scheduleDtRetry() {
+  clearTimeout(dtRetryTimer);
+  if (!pageOn("setlist")) return;
+  if (!dtLoadingSince) dtLoadingSince = Date.now();
+  const waited = Date.now() - dtLoadingSince;
+  if (waited > 8000) { dtLoadingSince = 0; return; }
+  dtRetryTimer = setTimeout(() => {
+    if (pageOn("setlist")) refreshKbdDetail();
+  }, waited < 1500 ? 90 : 400);
+}
 async function refreshKbdDetail() {
   if (!plSel) {
     dtKbd = null;
@@ -2664,6 +2692,7 @@ async function refreshKbdDetail() {
       // 永久空白，同数据回填也救不回）
       clearDtSlots();
       updateDtBadge();
+      if (es0 && es0.loading) scheduleDtRetry();   // 目标已换：拉新键
       return;
     }
     if (es0.loading) {
@@ -2677,12 +2706,13 @@ async function refreshKbdDetail() {
       }
       $("#dt-kbd-stat").textContent = "映射装载中…";
       updateDtBadge();
+      scheduleDtRetry();
       return;
     }
+    dtLoadingSince = 0;
     dtKbd = d;
     const es = es0;
-    // 仅异常态提示（装载中/不可用）；正常态不显计数（画蛇添足已删）
-    $("#dt-kbd-stat").textContent = es.loading ? "映射装载中…" : "";
+    $("#dt-kbd-stat").textContent = "";   // 正常态不显计数（装载中已提前返回）
     // defs=[] 是有效状态（插件被删光），不得回落到陈旧的本地 kbData；
     // 仅旧宿主缺字段时才用本地清单兜底
     const defs = Array.isArray(d.defs) ? d.defs : instDefs();
@@ -2694,9 +2724,6 @@ async function refreshKbdDetail() {
                  def.id);
     });
     updateDtBadge();
-    // 任意曲首答 loading（后台装载中）：短暂自拉直到数据就位
-    if (es.loading && pageOn("setlist"))
-      setTimeout(() => { if (pageOn("setlist")) refreshKbdDetail(); }, 700);
   } catch { /* 瞬断 */ }
 }
 

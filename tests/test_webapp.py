@@ -1492,7 +1492,7 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
     assert "未知乐器" in sg.App._kbd_test_web(fake, "ghost", 72)
 
 
-def test_kbd_record_and_get_shape():
+def test_kbd_record_and_get_shape(monkeypatch):
     """D3/D4：录制会话启动/停止；/kbd GET 附 defs/insts/ports/portStatus/
     songs/editSong/lastResult；editSong.slots 按乐器 id 字典。"""
     juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
@@ -1541,10 +1541,20 @@ def test_kbd_record_and_get_shape():
     # 真实 App 的 pt key 经 _kbd_edit_target 解析到点粒度段
     fake.by_key = {"A/歌一": {"name": "歌一", "path": "/p/a.cpr",
                               "team": "A", "key": "A/歌一"}}
+    # 详情视图不得碰端口枚举（winmm/BLE 在 Tk 线程最坏 1s，之前让编排页
+    # 1.5s 轮询每 3s 陪跑一次=选曲 1~2s 的主要来源）
+    def _no_ports():
+        raise AssertionError("详情视图不应枚举端口")
+    monkeypatch.setattr(sg.kbd_auto, "all_in_devices", _no_ports)
+    monkeypatch.setattr(sg.kbd_auto, "all_out_devices", _no_ports)
     out = sg.App._kbd_get_web(fake, song_key="pt:A#1")
     assert out["editSong"] == {"key": None, "loading": False, "slots": {}}
     out = sg.App._kbd_get_web(fake, song_key="A/歌一")
     assert out["editSong"]["key"] == "A/歌一" and out["editSong"]["loading"]
+    # 详情视图瘦身：不查端口快照/曲目清单（编排页 1.5s 轮询不再每 3s
+    # 陪跑一次 winmm/BLE 枚举，那是选曲 1~2s 冷峰的主要来源）
+    assert "ports" not in out and "portStatus" not in out
+    assert "songs" not in out
 
 
 def test_snapshot_vj_block():
