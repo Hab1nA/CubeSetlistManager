@@ -579,7 +579,8 @@ class ToneSwitcher:
         self._state_ver = 0        # 记账代际：bump/reset 作废在途发送的写回
         self._keep = {}            # winmm 输出口常驻句柄（口消失/失败/换口即弃）
         self._q = queue.Queue()
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
 
     def bump(self):
         """槽位换装完成时调用：作废队列中旧代际的槽位请求（移调/全停静音
@@ -599,15 +600,18 @@ class ToneSwitcher:
             self._bank = self._mode = None
             self._state_ver += 1
 
-    def stop(self):
+    def stop(self, wait=False):
         """重建收发器前调用：唤醒并结束旧发送线程（无 stop 时旧线程携 cfg
         活引用驻留，重建窗口可与新线程并发发送）。同步抬 epoch：队列里
-        还没轮到的旧槽位/预载直接跳过，早点让出独占的输出驱动口。"""
-        if self._stopping:
-            return
-        self._stopping = True
-        self.epoch += 1
-        self._q.put(None)          # 哨兵
+        还没轮到的旧槽位/预载直接跳过，早点让出独占的输出驱动口。
+        wait=True：热重载换线程时等旧线程收尾（在途 SysEx/BLE 最长数秒），
+        避免新旧两条线程并发写同一输出口；退出链用默认不等待。"""
+        if not self._stopping:
+            self._stopping = True
+            self.epoch += 1
+            self._q.put(None)      # 哨兵
+        if wait and self._t.is_alive() and self._t is not threading.current_thread():
+            self._t.join(timeout=2.5)
 
     def submit(self, slot, why=""):
         if slot:

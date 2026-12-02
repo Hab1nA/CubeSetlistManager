@@ -3,12 +3,15 @@
 stub App（test_manual_adopt/_FakeWebApp 同款手法，不启 Tk）。"""
 import http.client
 import json
+import os
 import pathlib
 import queue
 import sys
 import threading
 import time
 import types
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -1043,8 +1046,9 @@ class _DemoPlugin(kbd_auto.InstrumentBase):
 
 
 def test_reload_instruments_preserves_state(monkeypatch):
-    """热重载：同名乐器保留配置/槽位/移调记账，移除的乐器停收发器，
-    新增按 config 段建默认；端口快照与编辑缓存作废。"""
+    """热重载：同名乐器保留配置/槽位/移调记账，移除的乐器停收发器（等
+    收尾），新增按 config 段建默认；新收发器在换引用前建好；端口快照与
+    编辑缓存作废，装载代际抬升。"""
     juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
     juno_rt.switcher = _inst.FakeSwitcher()
     ax_rt.switcher = _inst.FakeSwitcher()
@@ -1052,16 +1056,27 @@ def test_reload_instruments_preserves_state(monkeypatch):
     juno_rt.shift, juno_rt.shift_ack = 3, 3
     ax_rt.slots = {84: {"pc": 2}}
     old_juno_sw, old_ax_sw = juno_rt.switcher, ax_rt.switcher
-    calls = []
+    created = []
+
+    class _NewSw:
+        def __init__(self, plugin, cfg, log, on_result=None):
+            self.plugin, self.cfg = plugin, cfg
+            self.stopped = False
+            created.append(self)
+
+        def stop(self, wait=False):
+            self.stopped = True
+
     app = types.SimpleNamespace(
         insts={"juno": juno_rt, "ax": ax_rt}, q=_Q(),
-        _inst_errors=[], _inst_routes={},
+        _inst_errors=[], _inst_routes={}, _on_kb_result=lambda d, e: None,
+        _load_lock=threading.Lock(), _load_gen=7,
         _kbd_ports_snap=(1, 2, 3), _kbd_song_cache={"A": {}},
-        _kbd_cache_gen={"A": 1}, _kb_warned={1}, _pre_warned={2},
-        _build_switchers=lambda: calls.append("sw"))
+        _kbd_cache_gen={"A": 1}, _kb_warned={1}, _pre_warned={2})
     monkeypatch.setattr(sg.instruments, "load_plugins",
                         lambda: ({"juno": juno_p.Instrument(),
                                   "demo": _DemoPlugin()}, ["warn"]))
+    monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _NewSw)
     monkeypatch.setattr(sg, "_load_config",
                         lambda: {"demo": {"inHint": "D2"}})
     assert sg.App._reload_instruments(app) is None
@@ -1069,19 +1084,104 @@ def test_reload_instruments_preserves_state(monkeypatch):
     assert app.insts["juno"].slots == {72: {"pc": 1}}       # 槽位保留
     assert app.insts["juno"].shift == 3                     # 移调记账保留
     assert app.insts["demo"].cfg["inHint"] == "D2"          # 新琴读 config 段
-    assert old_juno_sw.stopped and old_ax_sw.stopped        # 旧线程全停
-    assert calls == ["sw"] and app._inst_errors == ["warn"]
+    assert old_juno_sw.stopped and old_ax_sw.stopped        # 旧线程停
+    assert old_juno_sw.stop_wait and old_ax_sw.stop_wait    # 等收尾再换引用
+    # 新收发器在换引用前已建好（触发无「未就绪」空窗）
+    assert all(rt.switcher in created for rt in app.insts.values())
+    assert app._inst_errors == ["warn"]
+    assert app._load_gen == 8                               # 装载代际抬升
     assert app._kbd_ports_snap is None and app._kbd_song_cache is None
     assert app._kbd_cache_gen == {} and app._kb_warned == set()
 
 
-def test_plugin_import_and_delete(tmp_path, monkeypatch):
-    """导入/删除插件文件：.py 校验、同名不覆盖、删除仅限外部目录内文件。"""
+def test_plugin_import_rolls_back_bad_file(tmp_path, monkeypatch):
+    """坏插件回滚：文件复制后装载报错即删文件并再重载，不留无删除入口
+    的死文件；返回装载错误。"""
     pdir = tmp_path / "plugins"
     monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
     reloads = []
-    app = types.SimpleNamespace()
-    app._reload_instruments = lambda: reloads.append(1)
+    app = types.SimpleNamespace(_inst_errors=[])
+
+    def reload():
+        reloads.append(1)
+        app._inst_errors = ["bad.py 装载失败：SyntaxError"]
+
+    app._reload_instruments = reload
+    src = tmp_path / "bad.py"
+    src.write_text("x = 1", encoding="utf-8")
+    msg = sg.App._plugin_import_web(app, str(src))
+    assert msg and "插件未装载" in msg
+    assert not (pdir / "bad.py").exists()
+    assert len(reloads) == 2
+
+
+def test_plugin_import_rejects_symlink(tmp_path, monkeypatch):
+    """同名位置是符号链接（含悬空）时拒绝导入：copyfile 会跟随链接写出
+    到插件目录外，删除端点又按目录边界拒绝（无清理入口）。"""
+    pdir = tmp_path / "plugins"
+    pdir.mkdir()
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    target = tmp_path / "outside_target.py"
+    link = pdir / "evil.py"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("本机无创建符号链接权限")
+    src = tmp_path / "evil.py"
+    src.write_text("x = 1", encoding="utf-8")
+    app = types.SimpleNamespace(_reload_instruments=lambda: None)
+    assert "链接" in sg.App._plugin_import_web(app, str(src))
+    assert not target.exists()          # 未写出到目录外
+
+
+def test_plugin_endpoints_dispatch():
+    """/plugins/import|delete 与 /pickdir kind=py 的 HTTP 派发：成功 200、
+    方法错误串 400；pickdir 成功响应只有 path（前端按 HTTP 码判断，无 ok
+    字段，锁住契约防回归）。"""
+    calls = []
+    app = types.SimpleNamespace(calls=queue.Queue())
+    app._plugin_import_web = lambda path: calls.append(("import", path))
+    app._pickplugin_web = lambda: {"path": "C:/tmp/x.py"}
+
+    def _del(pid):
+        if pid == "juno":
+            return "内置插件不可删除"
+        calls.append(("delete", pid))
+        return None
+
+    app._plugin_delete_web = _del
+    srv = web_remote.WebServer(("127.0.0.1", 0), app, None, lambda: 0,
+                               page="")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever,
+                     kwargs={"poll_interval": 0.2}, daemon=True).start()
+    threading.Thread(target=_drain, args=(app,), daemon=True).start()
+    try:
+        code, _b = _req("POST", port, "/plugins/import",
+                        {"path": "C:/tmp/x.py"})
+        assert code == 200 and calls == [("import", "C:/tmp/x.py")]
+        code, body = _req("POST", port, "/plugins/delete", {"id": "juno"})
+        assert code == 400 and "内置" in body["error"]
+        code, _b = _req("POST", port, "/plugins/delete", {"id": "gm"})
+        assert code == 200 and calls[-1] == ("delete", "gm")
+        code, body = _req("POST", port, "/pickdir", {"kind": "py"})
+        assert code == 200 and body == {"path": "C:/tmp/x.py"}
+    finally:
+        srv.shutdown()
+
+
+def test_plugin_import_and_delete(tmp_path, monkeypatch):
+    """导入/删除插件文件：.py 校验、同名不覆盖、删除按来源表只认外部
+    目录内文件。"""
+    pdir = tmp_path / "plugins"
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    reloads = []
+    app = types.SimpleNamespace(_inst_errors=[])
+
+    def reload():
+        reloads.append(1)
+
+    app._reload_instruments = reload
     src = tmp_path / "demo_synth.py"
     src.write_text("x = 1", encoding="utf-8")
     assert sg.App._plugin_import_web(app, str(src)) is None
@@ -1095,16 +1195,15 @@ def test_plugin_import_and_delete(tmp_path, monkeypatch):
     hid.write_text("x", encoding="utf-8")
     assert "_" in sg.App._plugin_import_web(app, str(hid))
     assert "未选择" in sg.App._plugin_import_web(app, "")
-    # 删除：内置拒绝 / 目录外拒绝 / 目录内删除并重载
+    # 删除：来源表判定（内置拒绝 / 目录外拒绝 / 目录内删除并重载）
     outside = tmp_path / "outside.py"
     outside.write_text("x", encoding="utf-8")
-    app.insts = {
-        "juno": types.SimpleNamespace(plugin=juno_p.Instrument()),
-        "out": types.SimpleNamespace(
-            plugin=types.SimpleNamespace(source_path=str(outside))),
-        "demo": types.SimpleNamespace(
-            plugin=types.SimpleNamespace(source_path=str(pdir / "demo_synth.py"))),
-    }
+    app.insts = {"juno": object(), "out": object(), "demo": object()}
+    srcmap = {"juno": (True, None),
+              "out": (False, str(outside)),
+              "demo": (False, str(pdir / "demo_synth.py"))}
+    monkeypatch.setattr(sg.instruments, "source_of",
+                        lambda pid: srcmap.get(str(pid), (True, None)))
     assert sg.App._plugin_delete_web(app, "juno") == "内置插件不可删除"
     assert "未知乐器" in sg.App._plugin_delete_web(app, "ghost")
     assert "拒绝删除" in sg.App._plugin_delete_web(app, "out")

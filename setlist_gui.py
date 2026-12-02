@@ -1238,7 +1238,9 @@ class App:
                     for pid, s in self._load_inst_slots(
                             e["path"],
                             e["point"]["id"] if e["point"] else None).items():
-                        self.insts[pid].slots = s
+                        rt = self.insts.get(pid)
+                        if rt is not None:   # 热重载移除的乐器：丢弃该段
+                            rt.slots = s
                     self.cur_song_path = e["path"]
                     self.cur_point_id = e["point"]["id"] if e["point"] else None
                     # 重启恢复=当前条目已确认：补预载，否则首歌启动音符发出
@@ -1532,7 +1534,9 @@ class App:
         if self.ctrl is not None and self.ctrl.busy:
             self.q.put("切歌中，忽略音色音符 %s" % kbd_auto.note_name(d1))
             return
-        rt = self.insts[key]
+        rt = self.insts.get(key)
+        if rt is None:
+            return       # 插件刚被热重载移除：静默丢弃本次触发
         # 取槽+提交须与 _reload_entry_slots 的换装+代际 bump 同锁原子序：
         # 否则读旧槽→bump→提交的交错会把旧歌槽位按新代际放行（迟到错歌）
         with self._load_lock:
@@ -1790,7 +1794,9 @@ class App:
         loaded = self._load_inst_slots(entry["path"], pid)
         with self._load_lock:       # 写回与 _switch 清空/后台装载同锁原子化
             for ipid, s in loaded.items():   # （复审 R3-1：第三写者收编；IO 在锁外）
-                self.insts[ipid].slots = s
+                rt = self.insts.get(ipid)
+                if rt is not None:           # 期间热重载移除：丢弃该段
+                    rt.slots = s
             self.cur_song_path = entry["path"]
             self.cur_point_id = pid
         self._bump_switchers()      # 跨歌落位：作废旧歌在途请求+清 bank/模式记账
@@ -2887,9 +2893,12 @@ class App:
                 def run():
                     mapping = self._load_inst_slots(path, ptid)
                     inflight.discard(song_key)
-                    if self._kbd_cache_gen.get(song_key) != gen:
-                        return    # IO 期间已保存失效：不回写旧数据
-                    self._kbd_song_cache[song_key] = mapping
+                    try:
+                        if self._kbd_cache_gen.get(song_key) != gen:
+                            return    # IO 期间已保存失效：不回写旧数据
+                        self._kbd_song_cache[song_key] = mapping
+                    except (AttributeError, TypeError):
+                        pass      # 期间插件热重载置空了缓存：丢弃旧结果
                 threading.Thread(target=run, daemon=True).start()
             return out
         tgt = self._kbd_edit_target(loaded) if loaded else None
@@ -2985,18 +2994,13 @@ class App:
     def _reload_instruments(self):
         """重扫插件目录并热重建注册表（设置页导入/删除后，主线程）：
         同名乐器保留配置/已装载槽位/移调记账；移除的乐器停收发器；新乐器
-        按 config 段建默认状态。端口命中快照与编辑缓存一并作废（新琴可能
-        多/少一段）。"""
+        按 config 段建默认状态。新收发器全部建好后才换引用（触发不落空窗），
+        旧线程等收尾再放行（在途 SysEx/BLE 最长数秒），避免新旧并发写同一
+        输出口。换引用在 _load_lock 内并抬装载代际：在途装载不会落到旧琴。"""
         plugins, errors = instruments.load_plugins()
         routes, route_errs = instruments.build_routes(plugins)
         cfg = _load_config()
         old = self.insts
-        for rt in old.values():
-            if rt.switcher is not None:
-                try:
-                    rt.switcher.stop()
-                except Exception:
-                    pass
         insts = {}
         for pid, plugin in plugins.items():
             m = plugin.MANIFEST
@@ -3014,15 +3018,28 @@ class App:
                 rt.shift = prev.shift
                 rt.shift_ack = prev.shift_ack
                 rt.shift_at = prev.shift_at
+            try:    # 先建好再换引用：换完即时可发，无「收发器未就绪」空窗
+                rt.switcher = kbd_auto.ToneSwitcher(
+                    rt.plugin, rt.cfg, self.q.put,
+                    on_result=self._on_kb_result)
+            except Exception as e:
+                self.q.put("%s 音色收发器未启动：%s" % (rt.name, _err(e)))
             insts[pid] = rt
-        self.plugins = plugins
-        self.insts = insts
+        for rt in old.values():     # 旧线程先停并等收尾，再放新线程上场
+            if rt.switcher is not None:
+                try:
+                    rt.switcher.stop(wait=True)
+                except Exception:
+                    pass
+        with self._load_lock:
+            self.insts = insts
+            self.plugins = plugins
+            self._inst_routes = routes
+            self._load_gen = getattr(self, "_load_gen", 0) + 1
+            self._kbd_cache_gen = {}
         self._inst_errors = list(errors) + list(route_errs)
-        self._inst_routes = routes
-        self._build_switchers()
         self._kbd_ports_snap = None
         self._kbd_song_cache = None
-        self._kbd_cache_gen = {}
         self._kb_warned, self._pre_warned = set(), set()
         self.q.put("乐器插件已重新装载：%d 件%s"
                    % (len(insts),
@@ -3031,7 +3048,8 @@ class App:
         return None
 
     def _plugin_import_web(self, src):
-        """导入插件文件到插件目录并热重载（主线程）。同名不覆盖。"""
+        """导入插件文件到插件目录并热重载（主线程）。同名不覆盖；坏插件
+        回滚（删文件+再重载）并返回装载错误，不留无删除入口的死文件。"""
         if not isinstance(src, str) or not src.strip():
             return "未选择插件文件"
         p = pathlib.Path(src)
@@ -3040,23 +3058,43 @@ class App:
         if p.name.startswith("_"):
             return "插件文件名不能以 _ 开头"
         d = instruments.user_dir()
+        dst = d / p.name
         try:
             d.mkdir(parents=True, exist_ok=True)
-            dst = d / p.name
+            # 符号链接（含悬空）一律拒绝：exists/copyfile 都跟随链接，会
+            # 写出到插件目录外，而删除端点按目录边界拒绝（无清理入口）
+            if dst.is_symlink():
+                return "同名位置已有链接，拒绝导入"
             if dst.exists():
                 return "同名插件已存在：请先删除再导入"
             shutil.copyfile(p, dst)
+            if dst.resolve().parent != d.resolve():
+                dst.unlink()
+                return "插件目录异常：目标不在插件目录内"
         except OSError as e:
+            try:
+                dst.unlink()
+            except OSError:
+                pass
             return "导入插件失败：%s" % e
-        return self._reload_instruments()
+        self._reload_instruments()
+        bad = [e for e in self._inst_errors if dst.name in e]
+        if bad:
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            self._reload_instruments()
+            return "插件未装载：%s" % bad[0]
+        return None
 
     def _plugin_delete_web(self, pid):
         """删除外部插件文件并热重载；内置插件/目录外文件拒绝。"""
         rt = self.insts.get(str(pid))
         if rt is None:
             return "未知乐器：%s" % pid
-        src = getattr(rt.plugin, "source_path", None)
-        if not src:
+        builtin, src = instruments.source_of(pid)
+        if builtin or not src:
             return "内置插件不可删除"
         p = pathlib.Path(src)
         try:
@@ -3067,14 +3105,13 @@ class App:
             return "删除插件失败：%s" % e
         return self._reload_instruments()
 
-    def _build_switchers(self):
+    def _build_switchers(self, wait=False):
         """按乐器注册表建/重建各琴发送线程（启动与端口热切换共用）。
-        已停止的旧线程先唤醒退出——否则携 cfg 活引用驻留，重建窗口可与
-        新线程并发发送。"""
+        wait=True 等旧线程收尾再建新（热切换/热重载不并发写同一输出口）。"""
         for rt in self.insts.values():
             if rt.switcher is not None:
                 try:
-                    rt.switcher.stop()
+                    rt.switcher.stop(wait=wait)
                 except Exception:
                     pass
                 rt.switcher = None
@@ -3095,7 +3132,7 @@ class App:
                 pass
         if kb_changed:
             self.kb_port = None
-            self._build_switchers()
+            self._build_switchers(wait=True)
         if not self.kb_hint:
             if kb_changed:
                 self.q.put("键盘自动化监听已停用")
@@ -4379,7 +4416,9 @@ class App:
                         # 竞态互相覆写（时长 0=推进暂闭，对位 tick 随后填）
                         self.watch.set_duration(0, 0.0)
                 for ipid, s in loaded.items():
-                    self.insts[ipid].slots = s
+                    rt = self.insts.get(ipid)
+                    if rt is not None:       # 期间热重载移除：丢弃该段
+                        rt.slots = s
                 self.cur_song_path = path
                 self.cur_point_id = pid
         threading.Thread(target=run, daemon=True).start()
@@ -4397,7 +4436,9 @@ class App:
             if gen != self._load_gen:
                 return          # 已被更新的装载/切歌取代：由后来者落位
             for ipid, s in loaded.items():
-                self.insts[ipid].slots = s
+                rt = self.insts.get(ipid)
+                if rt is not None:           # 期间热重载移除：丢弃该段
+                    rt.slots = s
             self.cur_song_path = e["path"]
             self.cur_point_id = pid
             self._bump_switchers()   # 作废队列里旧代际槽位请求（防旧音色迟到）

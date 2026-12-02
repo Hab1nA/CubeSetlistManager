@@ -2179,6 +2179,7 @@ function instLive(id) {
 function instElId(id, side, suf) {
   return "kb-" + id + "-" + side + (suf || "");
 }
+let kbPortsRebuilt = false;   // defs 变化重建过端口卡：回填选中不许跳过
 function buildInstPorts() {
   const box = $("#inst-ports");
   const defs = instDefs();
@@ -2186,6 +2187,7 @@ function buildInstPorts() {
       + JSON.stringify(d.ports)).join("|");
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
+  kbPortsRebuilt = true;
   box.innerHTML = "";
   defs.forEach(def => {
     const card = document.createElement("div");
@@ -2327,7 +2329,8 @@ function renderKbdPorts(force) {
     setSt(instElId(def.id, "in", "-st"), st.in);
     setSt(instElId(def.id, "out", "-st"), st.out);
   });
-  if (!force && kbPortsInit) return;
+  if (!force && kbPortsInit && !kbPortsRebuilt) return;
+  kbPortsRebuilt = false;   // 回填过：新卡的选中已与已存配置一致
   instDefs().forEach(def => {
     const live = instLive(def.id);
     const st = ps[def.id] || {};
@@ -3327,7 +3330,7 @@ async function pluginDelete(id) {
 }
 $("#st-inst-import").addEventListener("click", async () => {
   const p = await post("/pickdir", {kind: "py"});
-  if (!p.ok || !p.path) return;          // 取消选择：静默
+  if (p._st !== 200 || !p.path) return;  // 取消选择/宿主不支持：静默
   const j = await post("/plugins/import", {path: p.path});
   if (j.ok) {
     toast("插件已导入并装载");

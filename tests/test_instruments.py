@@ -101,6 +101,44 @@ def test_public_defs_source_flags(tmp_path, monkeypatch):
     assert ext["source"] == "file" and ext["file"] == "demo_synth.py"
 
 
+FROZEN = """# -*- coding: utf-8 -*-
+import kbd_auto
+from dataclasses import dataclass
+
+MANIFEST = {
+    "id": "frozen", "name": "Frozen", "api": 1,
+    "configKey": "frozen", "slotKey": "frozen",
+    "defaults": dict(inHint="F", outHint="F"),
+    "slots": {"from": 112, "to": 113},
+}
+
+
+@dataclass(frozen=True)
+class Instrument(kbd_auto.InstrumentBase):
+    MANIFEST = MANIFEST
+
+    def switch_msgs(self, slot, cfg):
+        return []
+
+    def shift_msgs(self, total, cfg):
+        return []
+"""
+
+
+def test_frozen_dataclass_plugin_loads(tmp_path, monkeypatch):
+    """合规的 frozen dataclass Instrument 不能被来源标记打崩（曾直接写
+    实例属性→FrozenInstanceError→load_plugins 抛异常拖垮启动）。"""
+    monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    (tmp_path / "frozen.py").write_text(FROZEN, encoding="utf-8")
+    plugins, errors = instruments.load_plugins()
+    assert errors == []
+    assert "frozen" in plugins
+    assert instruments.source_of("frozen") == (False,
+                                               str(tmp_path / "frozen.py"))
+    d = [x for x in instruments.public_defs(plugins) if x["id"] == "frozen"][0]
+    assert d["source"] == "file" and d["file"] == "frozen.py"
+
+
 def test_external_drop_in_and_bad_file_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
     (tmp_path / "demo_synth.py").write_text(GOOD, encoding="utf-8")

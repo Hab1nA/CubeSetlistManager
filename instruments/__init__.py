@@ -164,18 +164,22 @@ def _builtin_modules():
     return (("juno_ds88", juno_ds88), ("ax09_lucina", ax09_lucina))
 
 
-def _mark(inst, builtin, path=None):
-    """来源标记：前端据此只对外部插件给「删除」；删除只认目录内文件。"""
-    inst.builtin = bool(builtin)
-    if path is not None:
-        inst.source_path = str(path)
-    return inst
+# 插件来源表（id → (builtin, 文件路径)）：不写实例属性——合规的
+# frozen dataclass/__slots__ Instrument 赋值会抛异常，不能拖垮装载。
+_SOURCE = {}
+
+
+def source_of(pid):
+    """插件来源 → (是否内置, 文件路径|None)；未知 id 按内置处理。"""
+    builtin, path = _SOURCE.get(str(pid), (True, None))
+    return bool(builtin), path
 
 
 def load_plugins():
     """装载内置+外部插件 → (plugins: {id: Instrument}, errors: [str])。
     顺序即界面顺序：内置在前，外部按文件名排序。"""
     plugins, errors = {}, []
+    _SOURCE.clear()
     mods = []
     try:
         mods.extend((name, mod, True, None)
@@ -202,7 +206,6 @@ def load_plugins():
         inst = _load_one(src, mod, errors)
         if inst is None:
             continue
-        _mark(inst, builtin, path)
         pid = inst.MANIFEST["id"]
         if pid in plugins:
             errors.append("%s：id %s 与已装载插件重复，已跳过" % (src, pid))
@@ -224,6 +227,7 @@ def load_plugins():
                           % (src, clash.MANIFEST["id"]))
             continue
         plugins[pid] = inst
+        _SOURCE[pid] = (builtin, str(path) if path is not None else None)
     return plugins, errors
 
 
@@ -279,12 +283,12 @@ def public_defs(plugins):
         m = p.MANIFEST
         sh = m.get("shift") or {}
         ports = m.get("ports") or {}
+        builtin, src = _SOURCE.get(pid, (True, None))
         out.append({
             "id": pid,
             "name": str(m.get("name") or pid),
-            "source": "builtin" if getattr(p, "builtin", True) else "file",
-            "file": (pathlib.Path(getattr(p, "source_path", "")).name
-                     if getattr(p, "source_path", "") else None),
+            "source": "builtin" if builtin else "file",
+            "file": pathlib.Path(src).name if src else None,
             "ports": {"in": bool(ports.get("in", True)),
                       "out": bool(ports.get("out", True))},
             "slots": [m["slots"]["from"], m["slots"]["to"]],

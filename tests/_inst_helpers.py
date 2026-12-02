@@ -40,8 +40,9 @@ class FakeSwitcher:
     def reset(self):
         pass
 
-    def stop(self):
+    def stop(self, wait=False):
         self.stopped = True
+        self.stop_wait = wait
 
 
 def make_insts():
