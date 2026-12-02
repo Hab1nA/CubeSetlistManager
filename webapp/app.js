@@ -3004,14 +3004,21 @@ const portOk = id => {
   const v = Number($("#" + id).value);
   return Number.isInteger(v) && v >= 1 && v <= 65535;
 };
-// 启动音符撞翻谱音符（48/49 翻页、72–81 设备槽位）就会被本模块先截走、
-// 翻谱动作静默丢失——后端同表拒绝，前端先标红给出原因
-const TURN_NOTES = new Set([48, 49, ...Array.from({length: 10}, (_, i) => 72 + i)]);
+// 启动音符撞翻谱口消费者（翻页命令 + 各乐器槽位音符）会被本模块先截走、
+// 翻谱动作静默丢失——撞号集由 /settings 的 score.reserved 下发（随乐器
+// 插件声明变化），未装载时回落内置两件的占用；后端同表拒绝
+let scoreReserved = new Set([48, 49,
+    ...Array.from({length: 10}, (_, i) => 72 + i)]);
+function setScoreReserved(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  scoreReserved = new Set(list.filter(n => Number.isInteger(n)));
+}
 const scoreNoteOk = () => {
   const raw = $("#st-score-note").value.trim();
   if (raw === "") return false;           // 空=0 会落成永远发不出的音符
   const v = Number(raw);
-  return Number.isInteger(v) && v >= 0 && v <= 127 && !TURN_NOTES.has(v);
+  return Number.isInteger(v) && v >= 0 && v <= 127
+      && !scoreReserved.has(v);
 };
 const scoreBarsOk = () => {
   const raw = $("#st-score-bars").value.trim();
@@ -3044,7 +3051,7 @@ function stDirty() {
   $("#st-dirty").hidden = !dirty;
   $("#st-save").disabled = dirty && !bad ? false : true;
   $("#st-save").title = badPort ? "端口须为 1-65535 的整数"
-      : badNote ? "启动音符须为 0-127 且避开 48/49 与 72-81（翻谱音符）"
+      : badNote ? "启动音符须为 0-127 且避开翻谱与乐器槽位占用的音符"
       : badBars ? "预备小节须为 0-8 的整数" : "";
 }
 // ---- 底座切换：两底座各自记忆工程库/程序路径（后端 dawSettings 按底座
@@ -3303,6 +3310,7 @@ async function refreshSettings(force) {
     // （保存成功后的回读走 force=true 重抓基线）
     if (!force && stBase !== null && stSnap() !== stBase) return;
     renderScore(d.score, true);
+    setScoreReserved((d.score || {}).reserved);
     fillSel("st-clock", d.clockHint, d.ports || [], " · 未接入");
     fillSel("st-vj", d.vjHint, d.ports || [], " · 未接入");
     fillSel("st-kb", d.kbHint, d.ports || [], " · 未接入");
@@ -3395,7 +3403,7 @@ async function saveSettings() {
     return false;
   }
   if (scoreOn() && !scoreNoteOk()) {
-    toast("启动音符须为 0-127 且避开 48/49 与 72-81（翻谱音符）", "err");
+    toast("启动音符须为 0-127 且避开翻谱与乐器槽位占用的音符", "err");
     return false;
   }
   if (scoreOn() && !scoreBarsOk()) {

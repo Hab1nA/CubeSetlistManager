@@ -138,3 +138,73 @@ def test_route_preload_cc_from_manifest(tmp_path, monkeypatch):
     assert routes["preload"][21] == "demo"
     assert routes["slot_note"][92] == "demo"
     assert routes["shift_note"][65] == ("demo", 1)
+
+BAD_PORTS = GOOD.replace('"ports": {"in": True, "out": True},',
+                         '"ports": "yes",').replace('"id": "demo"',
+                                                    '"id": "badports"')
+NO_HINT = GOOD.replace('"defaults": dict(inHint="DEMO", outHint="DEMO",',
+                       '"defaults": dict(').replace('"id": "demo"',
+                                                   '"id": "nohint"')
+BAD_LEGACY = GOOD.replace('"legacyNotes": frozenset(),',
+                          '"legacyNotes": 5,').replace('"id": "demo"',
+                                                       '"id": "badlegacy"')
+BAD_STEP = GOOD.replace('"notes": {64: -1, 65: 1}',
+                        '"notes": {64: -1, 65: 2}').replace(
+    '"id": "demo"', '"id": "badstep"')
+RESERVED_CFG = GOOD.replace('"configKey": "demo"',
+                            '"configKey": "webRemote"').replace(
+    '"id": "demo"', '"id": "rescfg"')
+RESERVED_SLOT = GOOD.replace('"slotKey": "demo"',
+                             '"slotKey": "pointSlots"').replace(
+    '"id": "demo"', '"id": "resslot"')
+DUP_CFG = GOOD.replace('"id": "demo"', '"id": "dupcfg"').replace(
+    '"configKey": "demo"', '"configKey": "juno"')
+
+
+def _load_with(tmp_path, monkeypatch, **files):
+    monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    for name, text in files.items():
+        (tmp_path / (name + ".py")).write_text(text, encoding="utf-8")
+    return instruments.load_plugins()
+
+
+def test_manifest_runtime_contract_validation(tmp_path, monkeypatch):
+    """坏声明挡在装载期：缺端口提示/ports 非 dict/legacyNotes 非集合/
+    步进越界/保留 configKey/保留 slotKey 全部拒装。"""
+    plugins, errors = _load_with(
+        tmp_path, monkeypatch, badports=BAD_PORTS, nohint=NO_HINT,
+        badlegacy=BAD_LEGACY, badstep=BAD_STEP, rescfg=RESERVED_CFG,
+        resslot=RESERVED_SLOT)
+    assert list(plugins) == ["juno", "ax"]
+    joined = chr(10).join(errors)
+    for f in ("badports.py", "nohint.py", "badlegacy.py", "badstep.py",
+              "rescfg.py", "resslot.py"):
+        assert f in joined, f
+    assert "保留" in joined
+
+
+def test_config_slot_key_uniqueness(tmp_path, monkeypatch):
+    """configKey/slotKey 跨插件唯一：撞键会让保存互相覆盖，后者拒装。"""
+    plugins, errors = _load_with(tmp_path, monkeypatch, dup=DUP_CFG)
+    assert list(plugins) == ["juno", "ax"]
+    assert any("dup.py" in e and "冲突" in e for e in errors)
+
+
+CROSS = GOOD.replace(
+    '"slots": {"from": 92, "to": 93},',
+    '"slots": {"from": 64, "to": 64},')  # 槽位音符 64 撞自己的移调键
+CROSS = CROSS.replace('"cc": 20', '"cc": 18')  # 移调 CC18 撞 JUNO 预载
+
+
+def test_cross_table_collisions_reported(tmp_path, monkeypatch):
+    """同一音符既是移调键又是槽位键 / 同一 CC 既是移调又是预载：
+    派发优先级固定但必须逐条报错（否则设置页零提示）。"""
+    plugins, _errs = _load_with(tmp_path, monkeypatch, cross=CROSS)
+    routes, errors = instruments.build_routes(plugins)
+    assert routes["shift_note"][64][0] == "demo"
+    assert routes["slot_note"][64] == "demo"
+    assert routes["cc_shift"][18] == "demo"
+    assert routes["preload"][18] == "juno"
+    joined = chr(10).join(errors)
+    assert "音符 64 同时声明" in joined
+    assert "CC18 同时声明" in joined

@@ -157,6 +157,22 @@ def test_bad_config_never_breaks_startup():
     assert s.bars == 8                       # 钳位
 
 
+def test_reserved_extends_before_apply():
+    """乐器槽位音符在 apply 之前并入保留集：扩展后的撞号配置启动即拒
+    （否则升级后已启用配置会继续抢音）。移调键不占翻谱口，不并入。"""
+    logs = queue.Queue()
+    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 84},
+                       logs.put, reserved=frozenset(range(84, 90)))
+    assert not s.active and not s.enabled
+    assert "冲突" in logs.get_nowait()
+    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 50},
+                       logs.put, reserved=frozenset(range(84, 90)))
+    assert s.active                         # 默认 D2 与槽位音区不相撞
+    s = ss.ScoreServer({"enabled": True, "url": "http://h:1", "note": 48},
+                       logs.put, reserved=frozenset(range(84, 90)))
+    assert not s.enabled                    # 基础翻页命令仍在保留集
+
+
 def test_note_conflict_refused():
     """启动音符撞翻谱音符（48/49 与 72–81）：启用态直接拒绝，不吃翻谱动作。"""
     logs = queue.Queue()

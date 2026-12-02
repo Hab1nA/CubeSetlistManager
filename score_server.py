@@ -68,16 +68,19 @@ class ScoreServer:
     """App 持有一个实例。submit() 可在 winmm 回调线程调用（只入队）；
     请求由 daemon worker 串行发出，结果走 report（主窗口日志）。"""
 
-    def __init__(self, cfg, report, clock=time.monotonic, post=None):
+    def __init__(self, cfg, report, clock=time.monotonic, post=None,
+                 reserved=None):
         self._report = report
         self._clock = clock
         self._post = post or self._http_post
         self.song = None            # 当前歌名（切歌完成时 preload 记下）
         self.last = None            # 最近一次信号结果（设置页状态行）
-        # 翻谱口上与 cue 抢音的音符：基础占用（翻页命令 48/49 + 内置乐器
-        # 槽位 72-81）由 App 启动后按乐器插件路由表并集扩展（新乐器占用的
-        # 音符自动纳入，cue 撞号拒启用）
-        self.reserved = set(TURN_NOTES)
+        # 翻谱口上与 cue 抢音的音符：基础占用（翻页命令 48/49）由本模块
+        # 声明，乐器槽位音符（内置 72-81 + 外部插件声明）由 App 按插件
+        # 路由表传入——必须在 apply() 之前并集，否则启动期按旧集判定的
+        # 「已启用」配置在扩展后不会重新校验（升级后 cue 会抢音）。
+        # 移调键只走 Keyboard Automation 口，不占翻谱口，不并入。
+        self.reserved = set(TURN_NOTES) | set(reserved or ())
         self.apply(cfg)
         self.q = queue.Queue()          # song=预载（可丢），cue=准点信号
         threading.Thread(target=self._loop, daemon=True).start()

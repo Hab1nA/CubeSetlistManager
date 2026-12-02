@@ -33,8 +33,22 @@ def user_dir():
     return base / "plugins"
 
 
+# config.json 顶层保留段：插件 configKey 不得占用（会覆盖核心配置）
+_RESERVED_CONFIG = frozenset((
+    "daw", "dawSettings", "pedal", "webRemote", "obs", "scoreServer",
+    "topMost", "exitCloseApps", "launchAppsOnStart",
+    "vjPortHint", "kbPortHint", "clockPortHint", "mrPortHint",
+))
+# keyboard_automation.json 的容器键：插件 slotKey 不得占用
+_RESERVED_SLOT = frozenset(("pointSlots", "updated"))
+# 移调步进白名单（与 /shift 端点接受的 delta 一致）
+_SHIFT_STEPS = frozenset((-12, -1, 1, 12))
+
+
 def _check_manifest(m):
-    """插件声明校验（信任边界：外部文件手写，坏形状必须挡在装载期）。"""
+    """插件声明校验（信任边界：外部文件手写，坏形状必须挡在装载期）。
+    覆盖运行期契约：缺 inHint/outHint、ports 非 dict、legacyNotes 不可
+    迭代、步进越界等都会在首帧 /kbd 或槽位装载时炸掉整个乐器面。"""
     if not isinstance(m, dict):
         raise ValueError("缺 MANIFEST dict")
     pid = m.get("id")
@@ -47,8 +61,37 @@ def _check_manifest(m):
     for k in ("configKey", "slotKey"):
         if not isinstance(m.get(k), str) or not m[k].strip():
             raise ValueError("%s 缺失" % k)
-    if not isinstance(m.get("defaults"), dict):
+    if m["configKey"] in _RESERVED_CONFIG:
+        raise ValueError("configKey %s 是程序保留段" % m["configKey"])
+    if m["slotKey"] in _RESERVED_SLOT:
+        raise ValueError("slotKey %s 是槽位文件保留键" % m["slotKey"])
+    d = m.get("defaults")
+    if not isinstance(d, dict):
         raise ValueError("defaults 须为 dict")
+    for k in ("inHint", "outHint"):
+        if not isinstance(d.get(k), str):
+            raise ValueError("defaults.%s 须为字符串" % k)
+    for k in ("patchCh", "perfCh", "ch"):
+        if k in d and (not isinstance(d[k], int) or isinstance(d[k], bool)
+                       or not 1 <= d[k] <= 16):
+            raise ValueError("defaults.%s 须为 1-16 整数" % k)
+    for k in ("deviceId",):
+        if k in d and (not isinstance(d[k], int) or isinstance(d[k], bool)
+                       or not 0 <= d[k] <= 127):
+            raise ValueError("defaults.%s 须为 0-127 整数" % k)
+    if "dev" in d and (not isinstance(d["dev"], int)
+                       or isinstance(d["dev"], bool)):
+        raise ValueError("defaults.dev 须为整数")
+    ports = m.get("ports")
+    if ports is not None and (not isinstance(ports, dict)
+                              or any(not isinstance(v, bool)
+                                     for v in ports.values())):
+        raise ValueError("ports 须为 {in: bool, out: bool}")
+    legacy = m.get("legacyNotes")
+    if legacy is not None:
+        if not isinstance(legacy, (set, frozenset, list, tuple))                 or any(not isinstance(n, int) or isinstance(n, bool)
+                       or not 0 <= n <= 127 for n in legacy):
+            raise ValueError("legacyNotes 须为音符整数集合")
     sl = m.get("slots")
     if not isinstance(sl, dict):
         raise ValueError("slots 缺失")
@@ -60,9 +103,7 @@ def _check_manifest(m):
         raise ValueError("slots.from 不得大于 to")
     sh = m.get("shift")
     if sh is not None:
-        if not isinstance(sh, dict) or not isinstance(sh.get("cc"), int) \
-                or isinstance(sh.get("cc"), bool) \
-                or not 0 <= sh["cc"] <= 127:
+        if not isinstance(sh, dict) or not isinstance(sh.get("cc"), int)                 or isinstance(sh.get("cc"), bool)                 or not 0 <= sh["cc"] <= 127:
             raise ValueError("shift.cc 须为 0-127 整数")
         if not isinstance(sh.get("limit"), int) or not 1 <= sh["limit"] <= 64:
             raise ValueError("shift.limit 须为 1-64 整数")
@@ -71,15 +112,17 @@ def _check_manifest(m):
         notes = sh.get("notes")
         if not isinstance(notes, dict) or not notes:
             raise ValueError("shift.notes 须为非空 dict")
-        for n, d in notes.items():
-            if not isinstance(n, int) or not 0 <= n <= 127 \
-                    or not isinstance(d, int) or isinstance(d, bool):
-                raise ValueError("shift.notes 须 {音符: 半音数}")
+        for n, dlt in notes.items():
+            if not isinstance(n, int) or isinstance(n, bool)                     or not 0 <= n <= 127:
+                raise ValueError("shift.notes 音符须为 0-127 整数")
+            if not isinstance(dlt, int) or isinstance(dlt, bool)                     or dlt not in _SHIFT_STEPS:
+                raise ValueError("shift.notes 步进须为 -12/-1/1/12")
     pr = m.get("preload")
-    if pr is not None and (not isinstance(pr, dict)
-                           or not isinstance(pr.get("cc"), int)
-                           or not 0 <= pr["cc"] <= 127):
-        raise ValueError("preload.cc 须为 0-127 整数")
+    if pr is not None:
+        if not isinstance(pr, dict) or not isinstance(pr.get("cc"), int)                 or isinstance(pr.get("cc"), bool)                 or not 0 <= pr["cc"] <= 127:
+            raise ValueError("preload.cc 须为 0-127 整数")
+        if sh is not None and pr["cc"] == sh.get("cc"):
+            raise ValueError("preload.cc 与 shift.cc 相同")
 
 
 def _load_one(src, mod, errors):
@@ -139,6 +182,16 @@ def load_plugins():
         if pid in plugins:
             errors.append("%s：id %s 与已装载插件重复，已跳过" % (src, pid))
             continue
+        m = inst.MANIFEST
+        # configKey/slotKey 跨插件唯一：撞键会让保存互相覆盖（configKey
+        # 字典折叠只落最后一个；slotKey 会覆盖对方槽位段）
+        clash = next((q for q in plugins.values()
+                      if q.MANIFEST["configKey"] == m["configKey"]
+                      or q.MANIFEST["slotKey"] == m["slotKey"]), None)
+        if clash is not None:
+            errors.append("%s：configKey/slotKey 与插件 %s 冲突，已跳过"
+                          % (src, clash.MANIFEST["id"]))
+            continue
         plugins[pid] = inst
     return plugins, errors
 
@@ -176,6 +229,14 @@ def build_routes(plugins):
             claim(preload, pr, pid, "预载控制器 CC")
         for n in range(m["slots"]["from"], m["slots"]["to"] + 1):
             claim(slot_note, n, pid, "槽位音符")
+    # 跨类撞号：同一音符既是移调键又是槽位键 / 同一 CC 既是移调又是预载。
+    # 派发优先级固定（移调先判），后者静默不可达——逐条报错让设置页可见
+    for n in sorted(set(shift_note) & set(slot_note)):
+        errors.append("音符 %d 同时声明为移调键与槽位键（%s/%s），按移调优先"
+                      % (n, shift_note[n][0], slot_note[n]))
+    for cc in sorted(set(cc_shift) & set(preload)):
+        errors.append("控制器 CC%d 同时声明为移调与预载（%s/%s），按移调优先"
+                      % (cc, cc_shift[cc], preload[cc]))
     return {"cc_shift": cc_shift, "preload": preload,
             "shift_note": shift_note, "slot_note": slot_note}, errors
 

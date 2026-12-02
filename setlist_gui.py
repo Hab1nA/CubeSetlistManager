@@ -158,6 +158,31 @@ def _atomic_write(path, text):
     _ac.atomic_write(path, text, here=_HERE)
 
 
+def _migrate_config_aliases(cfg, plugins):
+    """旧别名键一次性迁移（如 ax09 段曾有的误写键 ax）：别名是旧版界面
+    保存的最近值，覆盖主键后删除别名并尝试落盘（幂等——落盘失败时内存
+    已合并，下次启动重跑同一合并结果）。返回迁移过的 configKey 列表。"""
+    moved = []
+    for plugin in plugins.values():
+        m = plugin.MANIFEST
+        for alias in m.get("configAliases") or ():
+            sec = cfg.get(alias)
+            if not isinstance(sec, dict):
+                continue
+            main = cfg.get(m["configKey"])
+            main = dict(main) if isinstance(main, dict) else {}
+            main.update(sec)
+            cfg[m["configKey"]] = main
+            del cfg[alias]
+            moved.append("%s→%s" % (alias, m["configKey"]))
+    if moved:
+        try:
+            _save_config(cfg)
+        except (ValueError, OSError, RuntimeError):
+            pass
+    return moved
+
+
 # ---- 文件日志（审计 #15：q 消费漏斗单点接入；专用线程异步落盘——
 #     日志行已在 Tk 线程消费，磁盘 IO 再入专用线程，主线程零等待）----
 _LOGDIR = pathlib.Path(os.environ.get("APPDATA") or str(_HERE)) / \
@@ -488,6 +513,10 @@ def _score_payload(app):
             "token": str(cfg.get("token") or ""),
             "note": ss.note if ss is not None else d["note"],
             "bars": ss.bars if ss is not None else d["bars"],
+            # 启动音符撞号集（翻页命令 + 各插件槽位音符）：前端标红同源，
+            # 不再硬编码 48/49+72-81
+            "reserved": sorted(getattr(ss, "reserved", None)
+                               or score_server.TURN_NOTES),
             "last": getattr(ss, "last", None)}
 
 
@@ -541,17 +570,12 @@ class App:
         self.plugins, self._inst_errors = instruments.load_plugins()
         self._inst_routes, _route_errs = instruments.build_routes(self.plugins)
         self._inst_errors = self._inst_errors + _route_errs
+        # 旧别名键（ax）一次性并入主键并落盘，之后只认 configKey
+        self._alias_moved = _migrate_config_aliases(cfg, self.plugins)
         self.insts = {}
         for pid, plugin in self.plugins.items():
             m = plugin.MANIFEST
             icfg = dict(m["defaults"])
-            # 旧别名键（如 ax09 曾有的误写键 ax）读入兼容：主键声明为准，
-            # 别名只补主键缺的项；保存一律归一写 configKey（别名不再产生）
-            for alias in m.get("configAliases") or ():
-                sec = cfg.get(alias)
-                if isinstance(sec, dict):
-                    for k, v in sec.items():
-                        icfg.setdefault(k, v)
             sec = cfg.get(m["configKey"])
             if isinstance(sec, dict):
                 icfg.update(sec)
@@ -567,6 +591,8 @@ class App:
             if c.exists():
                 self.q.put("界面异常：检测到损坏的数据文件 %s，已隔离；"
                            "本次按默认值启动，可从同名 .bak 恢复" % c.name)
+        if self._alias_moved:
+            self.q.put("旧配置键已迁移：%s" % "、".join(self._alias_moved))
         # 一次性后台线程（探针/装载/热应用…）的异常统一进日志：此前
         # daemon 线程死亡静默，只有 Tk 回调与排水链有兜底
         threading.excepthook = self._thread_exc
@@ -609,12 +635,10 @@ class App:
         self.web = None
         self._web_snap = {}     # /state 快照（_tick_banner 每 400ms 重建）
         # 谱面服务器（scoreServer 段）：启动音符经翻谱信号口到达，见 score_server.py
+        # 乐器槽位音符（按插件路由表）在 apply 之前并入保留集，cue 撞号拒启用
         self.score_server = score_server.ScoreServer(
-            cfg.get("scoreServer"), self.q.put)
-        # 翻谱口与乐器槽位/移调音共用一条触发轨：乐器占用的音符一并纳入
-        # 保留集（cue 撞号会抢在翻谱动作之前被吞）
-        self.score_server.reserved |= frozenset(self._inst_routes["slot_note"]) \
-            | frozenset(self._inst_routes["shift_note"])
+            cfg.get("scoreServer"), self.q.put,
+            reserved=frozenset(self._inst_routes["slot_note"]))
         pl = _load_playlist(daw=self.daw)
         self._pl_discarded = bool(pl.get("discarded"))   # 丢弃态：探测不落盘
         self.pl_keys = pl["playlist"]   # 播放列表（用户编排，持久化）
@@ -1409,9 +1433,14 @@ class App:
         _, goal, same = plan
         if rt.switcher is None:
             return None
+        # 静默重发只对 throttle 型（JUNO：SysEx 瞬时完成，拖光标刷屏须压）；
+        # skip 型（AX：弯音链 0.25s，同值显式重发本就稀发）保留成功反馈，
+        # 与旧 _ax_shift_set 不带 quiet 的行为一致
+        quiet = same and (rt.manifest.get("shift") or {}).get("same") \
+            == "throttle"
         rt.switcher.submit_msgs(
             rt.plugin.shift_msgs(goal, rt.cfg),
-            why=_shift_why(rt.short, goal), quiet=same,
+            why=_shift_why(rt.short, goal), quiet=quiet,
             on_done=lambda err: (self._shift_mark_ok(key, goal)
                                  if not err else self._shift_undo(key, goal)))
         return None
@@ -3604,12 +3633,17 @@ class App:
             # 轨的 CC64 延音或挂留音不随走带停止消失（QLab Panic 同款安全网）
             for rt in self.insts.values():
                 sw = rt.switcher
-                if sw is not None:
+                if sw is None:
+                    continue
+                try:    # 单个插件构造序列抛异常不得跳过后续乐器与归零链
                     sw.submit_msgs(rt.plugin.panic_msgs(rt.cfg), "全停静音")
-                    if hasattr(sw, "reset"):
-                        sw.reset()  # 静场=琴可能被断电/面板改动，bank/模式
-                                    # 记账作废，下一触发发全序列（hasattr 兼
-                                    # 容测试桩；真类恒有）
+                except Exception as e:
+                    self.q.put("%s 全停静音序列构造失败：%s"
+                               % (rt.name, _err(e)))
+                if hasattr(sw, "reset"):
+                    sw.reset()  # 静场=琴可能被断电/面板改动，bank/模式
+                                # 记账作废，下一触发发全序列（hasattr 兼
+                                # 容测试桩；真类恒有）
             # 移调归零（跨歌同款：全停=两琴回安全态）。走带已被用户重新起播
             # 则不动：段内移调是此时应有的状态，归零=演出中错音。
             # 时码不可用（端口未配/从未收到 QF）=走带状态未知：不能按
