@@ -130,7 +130,9 @@ def parse_silence_ms(v, default=50):
 
 def valid_push_ip(ip):
     """推送目标只认点分 IPv4 的私网段（热点网段=RFC1918）与环回（本机自测
-    假翻谱设备用）；公网与链路本地（169.254，含云元数据地址）一律拒发。"""
+    假翻谱设备用）；Tailscale 的 100.64/10 CGNAT 段视同私网（能进 tailnet
+    的都过网关认证，且普通场馆/酒店局域网不会给同网设备分配该段）；公网与
+    链路本地（169.254，含云元数据地址）一律拒发。"""
     parts = str(ip or "").split(".")
     if len(parts) != 4:
         return False
@@ -142,7 +144,8 @@ def valid_push_ip(ip):
         return False
     a, b = o[0], o[1]
     return (a == 10 or (a == 192 and b == 168)
-            or (a == 172 and 16 <= b <= 31) or a == 127)
+            or (a == 172 and 16 <= b <= 31) or a == 127
+            or (a == 100 and 64 <= b <= 127))
 
 
 # 入站来源门与 valid_push_ip 同规则：/pedal/event 注入的是「按键」而非

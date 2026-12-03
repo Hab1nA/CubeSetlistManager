@@ -3317,7 +3317,9 @@ def test_score_push_ip():
     ok = web_remote.valid_push_ip
     assert ok("192.168.137.2") and ok("10.0.0.5") and ok("127.0.0.1")
     assert ok("172.16.1.1") and ok("172.31.255.255")
+    assert ok("100.64.0.1") and ok("100.127.255.254")   # Tailscale CGNAT
     for bad in ("8.8.8.8", "169.254.169.254", "172.32.0.1",
+                "100.63.0.1", "100.128.0.1", "100.0.0.1",
                 "abc", "", None, "300.1.1.1", "192.168.1", "pad.local"):
         assert not ok(bad), bad
 
