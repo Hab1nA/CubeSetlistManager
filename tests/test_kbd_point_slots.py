@@ -3,6 +3,10 @@
 import json
 
 import kbd_auto
+import _inst_helpers as _inst
+from plugins import juno_ds88 as juno_p
+
+LEGACY = juno_p.MANIFEST["legacyNotes"]
 import points
 
 
@@ -25,12 +29,12 @@ def test_mixed_anchor_migration_no_clobber(tmp_path):
     cpr = _cpr(tmp_path)
     kbd_auto.save_slots(cpr, {60: {"pc": 1}, 72: {"pc": 2}})  # 60=旧号（文件原样）
     # 文件里手工混入旧号 60 与新号 72（save 原样写）——load 时 60+12 撞 72
-    s = kbd_auto.load_slots(cpr)
+    s = kbd_auto.load_slots(cpr, legacy=LEGACY)
     assert s[72] == {"pc": 2}          # 新号保留
     assert s[60] == {"pc": 1}          # 旧号原地保留（60 不在触发区）
     # 纯旧号段照旧整段迁移
     kbd_auto.save_slots(cpr, {61: {"pc": 3}})
-    assert kbd_auto.load_slots(cpr) == {73: {"pc": 3}}
+    assert kbd_auto.load_slots(cpr, legacy=LEGACY) == {73: {"pc": 3}}
 
 
 def test_lazy_inherit_fallback(tmp_path):
@@ -81,7 +85,8 @@ def test_old_anchor_migration_applies_to_point_section(tmp_path):
         "slots": {72: {"pc": 1}},
         "pointSlots": {"1": {"slots": {60: {"msb": 85, "pc": 1}}}},
     }, ensure_ascii=False), encoding="utf-8")
-    assert kbd_auto.load_slots(cpr, point_id=1) == {72: {"msb": 85, "pc": 1}}
+    assert kbd_auto.load_slots(cpr, point_id=1, legacy=LEGACY) \
+        == {72: {"msb": 85, "pc": 1}}
 
 
 def test_dirty_point_id_is_ignored(tmp_path):
@@ -126,13 +131,14 @@ def test_goto_worker_reloads_point_slots(tmp_path):
             {"id": 2, "name": "P2", "start": 30.0, "end": 60.0}]}},
         pl_keys=["pt:L#1", "pt:L#2"], end_beh=["", ""], cur=0,
         cur_song_path=str(cpr), cur_point_id=1,
-        slots={72: {"pc": 51}}, ax_slots={},
+        insts=_inst.make_insts(),
         _load_lock=threading.Lock(), calls=queue.Queue(), watch=None,
         ctrl=types.SimpleNamespace(busy=False, transport=lambda a: None),
         q=_Q())
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     app._goto_send = lambda start, label: None
     setlist_gui.App._goto_worker(app, 1,
                                  app._resolve_entry("pt:L#2"), False, False)
@@ -143,7 +149,7 @@ def test_goto_worker_reloads_point_slots(tmp_path):
         except queue.Empty:
             break
     assert app.cur == 1 and app.cur_point_id == 2
-    assert app.slots == {72: {"pc": 52}}    # 切点后 live 槽位=新点段
+    assert app.insts["juno"].slots == {72: {"pc": 52}}  # 切点后 live=新点段
 
 
 class _Q:
@@ -170,18 +176,19 @@ def test_sync_list_reloads_after_deleting_current_point(tmp_path):
             {"id": 2, "name": "P2", "start": 30.0, "end": 60.0}]}},
         pl_keys=["pt:L#1", "pt:L#2"], end_beh=["", ""], cur=0,
         cur_song_path=str(cpr), cur_point_id=1, watch=None,
-        slots={72: {"pc": 2}}, ax_slots={},
+        insts=_inst.make_insts(),
         _load_lock=threading.Lock(), _persist=lambda: None)
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     app._repick_cur_by_position = lambda k: \
         setlist_gui.App._repick_cur_by_position(app, k)
     app._sync_watch_span = lambda: setlist_gui.App._sync_watch_span(app)
     app.points["L"]["points"] = app.points["L"]["points"][1:]  # 删点1
     assert setlist_gui.App._points_sync_list(app, "L") is None
     assert app.cur_point_id == 2            # 粒度跟随落点（点2 无段→回落）
-    assert app.slots == {72: {"pc": 1}}     # 点2 回落工程级映射
+    assert app.insts["juno"].slots == {72: {"pc": 1}}  # 点2 回落工程级
     assert app.pl_keys == ["pt:L#2"]        # 裁剪同步：只下架被删的段
     assert app.end_beh == [""]              # 行为表逐位对齐未漂移（2 点块缩 1 位）
     # 编辑器加点不自动上节目单（加段走素材库＋按钮）；增删他点不动装载
@@ -189,7 +196,7 @@ def test_sync_list_reloads_after_deleting_current_point(tmp_path):
         {"id": 3, "name": "P3", "start": 60.0, "end": 90.0})
     assert setlist_gui.App._points_sync_list(app, "L") is None
     assert app.pl_keys == ["pt:L#2"]        # 新点 P3 不复活/不追加
-    assert app.cur_point_id == 2 and app.slots == {72: {"pc": 1}}
+    assert app.cur_point_id == 2 and app.insts["juno"].slots == {72: {"pc": 1}}
     assert app.end_beh == [""]
     # 删点的行=该行行为随行消亡（逐行独立，不做块级迁移）
     app.pl_keys = ["pt:L#2", "pt:L#3", "X"]
@@ -218,11 +225,12 @@ def test_sync_list_keeps_curation(tmp_path):
         pl_keys=["pt:L#2", "X", "pt:L#3"],   # 离散块：P3 排在别歌后（返场）
         end_beh=["next", "", ""], cur=None, watch=None,
         cur_song_path=None, cur_point_id=None,
-        slots={}, ax_slots={}, durations={},
+        insts=_inst.make_insts(), durations={},
         _load_lock=threading.Lock(), _persist=lambda: None)
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     app._repick_cur_by_position = lambda k: \
         setlist_gui.App._repick_cur_by_position(app, k)
     app._sync_watch_span = lambda: setlist_gui.App._sync_watch_span(app)
@@ -267,11 +275,12 @@ def test_points_sync_reanchors_watch(tmp_path):
             {"id": 2, "name": "P2", "start": 30.0, "end": 60.0}]}},
         pl_keys=["pt:L#1", "pt:L#2"], end_beh=["", ""], cur=0,
         cur_song_path=str(cpr), cur_point_id=2, watch=W(),
-        slots={}, ax_slots={}, durations={},
+        insts=_inst.make_insts(), durations={},
         _load_lock=threading.Lock(), _persist=lambda: None)
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     app._repick_cur_by_position = lambda k: \
         setlist_gui.App._repick_cur_by_position(app, k)
     app._sync_watch_span = lambda: setlist_gui.App._sync_watch_span(app)

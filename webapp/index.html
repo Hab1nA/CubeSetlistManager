@@ -22,15 +22,15 @@
     <button class="nav b-setlist" data-page="setlist">
       <svg viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/></svg>
       编排</button>
-    <button class="nav b-pedal" data-page="pedal">
-      <svg viewBox="0 0 16 16"><rect x="3" y="9" width="10" height="4" rx="1.5"/><path d="M8 9V6"/><circle cx="8" cy="4" r="1.5"/></svg>
-      踩钉</button>
     <button class="nav b-kbd" data-page="kbd">
       <svg viewBox="0 0 16 16"><rect x="1.5" y="4.5" width="13" height="8" rx="1.5"/><path d="M4 7.5h.6M6.4 7.5h.6M8.8 7.5h.6M11.2 7.5h.6M4 9.8h8"/></svg>
-      键盘</button>
+      乐器</button>
     <button class="nav b-vj" data-page="vj">
       <svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="9.5" rx="1.5"/><path d="M5.5 14.5h5M8 12v2.5M6.5 5.5l3.5 2-3.5 2z"/></svg>
-      VJ</button>
+      视频</button>
+    <button class="nav b-pedal" data-page="pedal">
+      <svg viewBox="0 0 16 16"><rect x="3" y="9" width="10" height="4" rx="1.5"/><path d="M8 9V6"/><circle cx="8" cy="4" r="1.5"/></svg>
+      控制</button>
     <div class="side-gap"></div>
     <button class="nav b-settings" data-page="settings">
       <svg viewBox="0 0 16 16"><path d="M2.5 5h11M2.5 11h11"/><circle cx="6" cy="5" r="2"/><circle cx="10.5" cy="11" r="2"/></svg>
@@ -197,10 +197,7 @@
             <div class="card">
               <div class="md-head">音色映射
                 <span id="dt-kbd-stat" class="dim sm-txt"></span></div>
-              <div class="lbl dt-inst">JUNO DS-88</div>
-              <div id="dt-slots" class="slot-grid"></div>
-              <div class="lbl dt-inst">AX-09 Lucina</div>
-              <div id="dt-axslots" class="slot-grid"></div>
+              <div id="dt-inst-wrap"></div>
             </div>
           </div>
           </div>
@@ -210,7 +207,7 @@
     </section>
 
     <section class="page" id="p-pedal">
-      <h2>踩钉</h2>
+      <h2>控制</h2>
       <div class="stat-cards">
         <div class="card stat"><div class="stat-head"><div class="lbl">连接状态</div></div>
           <div class="stat-big" id="pedal-conn">…</div>
@@ -263,72 +260,21 @@
       <p class="page-note">本页打开期间踩钉临时静音，关闭本页恢复</p>
     </section>
 
-    <section class="page" id="p-kbd">
+<section class="page" id="p-kbd">
       <div class="page-head">
-        <h2>键盘</h2>
+        <h2>乐器</h2>
       </div>
       <div class="stat-cards">
         <div class="card stat"><div class="lbl">当前曲音色配置</div>
           <div id="kb-song" class="stat-song mq">—</div>
-          <div class="stat-pair">
-            <span><b id="kb-juno-n">0</b>/10<i>JUNO DS-88</i></span>
-            <span><b id="kb-ax-n">0</b>/6<i>AX-09 Lucina</i></span>
-          </div></div>
+          <div class="stat-pair" id="inst-counts"></div></div>
         <div class="card stat"><div class="lbl">最近切换</div>
           <div class="stat-big mq" id="kb-last">—</div></div>
       </div>
-      <div class="cards2">
-        <div class="card"><h3>JUNO DS-88 端口</h3>
-          <div class="field"><label for="kb-jin">输入<span class="f-st off"
-            id="kb-jin-st">未接</span></label>
-            <select id="kb-jin"></select></div>
-          <div class="field"><label for="kb-jout">输出<span class="f-st off"
-            id="kb-jout-st">未接</span></label>
-            <select id="kb-jout"></select></div>
-        </div>
-        <div class="card"><h3>AX-09 Lucina 端口</h3>
-          <div class="field"><label for="kb-ain">输入<span class="f-st off"
-            id="kb-ain-st">未接</span></label>
-            <select id="kb-ain"></select></div>
-          <div class="field"><label for="kb-aout">输出<span class="f-st off"
-            id="kb-aout-st">未接</span></label>
-            <select id="kb-aout"></select></div>
-        </div>
-      </div>
-      <div class="card slotcard">
+      <div id="inst-ports" class="cards2"></div>
+      <div class="card slotcard" id="inst-shift-card">
         <h3 title="触发轨两种写法：控制器直设（推荐，定位/起播自动补发）或键位步进（增量累加），两者可共存">移调信号<span class="h3-note">由自动化轨控制</span></h3>
-        <div class="shift-cols">
-          <div class="shift-col">
-            <div class="shift-head">
-              <span class="lbl">JUNO DS-88</span>
-              <span class="shift-val off" id="kb-jshift">原调</span>
-              <button type="button" class="btn ghost xs" data-zero="juno"
-                title="移调归零；下次定位或播放时按时间线恢复">归零</button>
-            </div>
-            <div class="shift-cc">控制器 CC16<span class="dim"> · 64 = 原调 · 范围 ±24 半音</span></div>
-            <div class="slot-grid vj-grid">
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="juno" data-delta="-1" title="向 JUNO 发送一次降半音"><span class="s-note">C2</span><span class="s-pc">降半音</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="juno" data-delta="1" title="向 JUNO 发送一次升半音"><span class="s-note">C#2</span><span class="s-pc">升半音</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="juno" data-delta="-12" title="向 JUNO 发送一次降八度"><span class="s-note">D2</span><span class="s-pc">降八度</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="juno" data-delta="12" title="向 JUNO 发送一次升八度"><span class="s-note">D#2</span><span class="s-pc">升八度</span></div>
-            </div>
-          </div>
-          <div class="shift-col">
-            <div class="shift-head">
-              <span class="lbl">AX-09 Lucina</span>
-              <span class="shift-val off" id="kb-ashift">原调</span>
-              <button type="button" class="btn ghost xs" data-zero="ax"
-                title="移调归零；下次定位或播放时按时间线恢复">归零</button>
-            </div>
-            <div class="shift-cc">控制器 CC17<span class="dim"> · 64 = 原调 · 范围 ±12 半音</span></div>
-            <div class="slot-grid vj-grid">
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="ax" data-delta="-1" title="向 AX-09 发送一次降半音"><span class="s-note">F2</span><span class="s-pc">降半音</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="ax" data-delta="1" title="向 AX-09 发送一次升半音"><span class="s-note">F#2</span><span class="s-pc">升半音</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="ax" data-delta="-12" title="向 AX-09 发送一次降八度"><span class="s-note">G2</span><span class="s-pc">降八度</span></div>
-              <div class="slot vj-cell shift-cell" role="button" tabindex="0" data-inst="ax" data-delta="12" title="向 AX-09 发送一次升八度"><span class="s-note">G#2</span><span class="s-pc">升八度</span></div>
-            </div>
-          </div>
-        </div>
+        <div class="shift-cols" id="inst-shift-cols"></div>
         <div class="pre-note shift-rule">
           <p><b>CC 轨写法</b>：移调段开头写目标值、结尾写回 <b>64</b>；
             目标值 = 64 + 半音数（升 2 个半音写 66，降 1 个八度写 52），
@@ -336,8 +282,15 @@
           <p><b>上方键位</b>：增量步进，两种写法可混用；推荐使用 CC 轨写法。</p>
         </div>
       </div>
+      <div class="card" id="inst-plugin-card">
+        <h3>乐器插件
+          <button id="inst-import" class="btn ghost sm"
+            title="选择一个 .py 插件文件导入并立即装载">导入插件</button></h3>
+        <div id="inst-cards" class="inst-cards"></div>
+        <p class="dim sm-txt">每个插件一张卡片（内容由插件声明）；卡片上可「导入插件」「删除插件」，立即生效。单文件 .py 放程序同目录 plugins 文件夹亦可</p>
+      </div>
       <div class="page-foot">
-        <span class="dim sm-txt">应用后生效：JUNO DS-88 / AX-09 Lucina 输入输出端口</span>
+        <span class="dim sm-txt" id="kb-foot">应用后生效：各乐器输入输出端口</span>
         <button id="kb-refresh" class="btn ghost">刷新端口</button>
         <button id="kb-save" class="btn primary">应用端口</button>
       </div>
@@ -345,7 +298,7 @@
     </section>
 
     <section class="page" id="p-vj">
-      <h2>VJ</h2>
+      <h2>视频</h2>
       <div class="stat-cards">
         <div class="card stat"><div class="lbl">OBS 连接</div>
           <div class="stat-big" id="vj-obs">…</div>
@@ -455,7 +408,7 @@
             <select id="st-clock"></select></div>
           <div class="field"><label for="st-vj">VJ 端口</label>
             <select id="st-vj"></select></div>
-          <div class="field"><label for="st-kb">键盘端口</label>
+          <div class="field"><label for="st-kb">乐器端口</label>
             <select id="st-kb"></select></div>
         </div>
         <p class="dim sm-txt">选「无」即停用该联动；未接入的设备按原名保留，回连自动接上</p>

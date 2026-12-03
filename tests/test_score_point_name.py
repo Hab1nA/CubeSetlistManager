@@ -12,6 +12,7 @@ import types
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import setlist_gui
+import _inst_helpers as _inst
 
 
 class _Q(list):
@@ -42,11 +43,11 @@ def _app():
             {"id": 2, "name": "P2", "start": 30.0, "end": 60.0}]}},
         pl_keys=["pt:L#1", "pt:L#2"], end_beh=["", ""], cur=None,
         cur_song_path="/p1", cur_point_id=None,
-        slots={}, ax_slots={}, juno_shift=0, ax_shift=0, mtc=None,
+        insts=_inst.make_insts(), mtc=None,
         watch=_FakeWatch(), q=_Q(),
         _load_lock=threading.Lock(), calls=queue.Queue())
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
-    app._shift_reset = lambda: setlist_gui.App._shift_reset(app)
+    _inst.bind(app)
     fed = []
     app.score_server = types.SimpleNamespace(preload=lambda s: fed.append(s))
     return app, fed
@@ -105,7 +106,7 @@ def test_startup_restore_point_entry_preloads_display(monkeypatch, tmp_path):
     monkeypatch.setattr(setlist_gui.points, "load_points",
                         lambda d: (app.points["L"], None))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (0.0, 120.0))
     monkeypatch.setattr(setlist_gui.daw_ctrl, "current_project",
@@ -120,7 +121,7 @@ def test_adopt_point_entry_preloads_display(monkeypatch):
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (0.0, 120.0))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app, fed = _app()
     app.cur = None                       # 游离后跟随：命中首条=点条目
     app._adopted_load = lambda key, gen: \
@@ -133,7 +134,7 @@ def test_adopt_position_aware_picks_current_segment(monkeypatch):
     """手动跟随命中多段歌：采纳与预载按光标所在段取，不再是盲取播放列表
     首个（11-29 P2 分叉根修——指针与谱面名在采纳时刻即对齐）。"""
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app, fed = _app()
     app.cur = None
     app.mtc = types.SimpleNamespace(position=lambda: 45.0)   # 光标在 P2 段内
@@ -145,7 +146,7 @@ def test_adopt_position_aware_picks_current_segment(monkeypatch):
 def test_adopt_position_unknown_keeps_first(monkeypatch):
     """位置未知（刚开工程全帧未到）：回落播放列表序首个（同旧口径）。"""
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app, fed = _app()
     app.cur = None
     app.mtc = None
@@ -193,7 +194,7 @@ def _lib_app(tmp_path, monkeypatch):
     cpr = tmp_path / "song.cpr"
     cpr.write_text("", encoding="utf-8")
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app, fed = _app()
     app.by_key = {"L": {"key": "L", "name": "X", "path": str(cpr)}}
     app.cur = 0

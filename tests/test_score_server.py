@@ -157,6 +157,17 @@ def test_bad_config_never_breaks_startup():
     assert s.bars == 8                       # 钳位
 
 
+def test_instrument_tone_slots_do_not_occupy_score_port():
+    """乐器音色槽位（含 AX 84-89）只在 Keyboard Automation 口，不占翻谱口：
+    保留集=翻谱口消费者（48/49 + 72-81），cue 仍可自由使用 50/84/89。"""
+    logs = queue.Queue()
+    for free in (50, 84, 89):
+        s = ss.ScoreServer({"enabled": True, "url": "http://h:1",
+                            "note": free}, logs.put)
+        assert s.active, free
+    assert ss.ScoreServer({"enabled": False}, logs.put).reserved         == set(ss.TURN_NOTES)
+
+
 def test_note_conflict_refused():
     """启动音符撞翻谱音符（48/49 与 72–81）：启用态直接拒绝，不吃翻谱动作。"""
     logs = queue.Queue()

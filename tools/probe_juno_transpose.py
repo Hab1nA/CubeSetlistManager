@@ -24,6 +24,8 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import kbd_auto
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 import midi_bridge as mb
 
 DEV = 0x10                     # JUNO 设备 ID（与软件默认 deviceId 一致）
@@ -45,7 +47,7 @@ def _selftest():
     # 与软件里久经验证的模式切换消息逐字节一致：证明地址/校验和格式没写错
     for mode in range(5):
         assert dt1((0x01, 0x00, 0x00, 0x00), [mode]) \
-            == kbd_auto.mode_sysex(mode, DEV), mode
+            == juno_p.mode_sysex(mode, DEV), mode
     both = dt1(ADDR_TRANSPOSE, [NEUTRAL + 2, NEUTRAL + 1])
     assert both[:12] == bytes([0xF0, 0x41, DEV, 0, 0, 0x3A, 0x12,
                                0x01, 0x00, 0x00, 0x12, 0x42])
@@ -84,7 +86,7 @@ def step(n, title, expect, fn):
 def reset_all(h):
     """三项回原调：Transpose/Octave 单条两字节 + Master Key Shift 0x40。"""
     e1 = mb.send_sysex_h(h, dt1(ADDR_TRANSPOSE, [NEUTRAL, NEUTRAL]))
-    e2 = mb.send_sysex_h(h, kbd_auto.shift_msgs(0)[0][1])
+    e2 = mb.send_sysex_h(h, juno_p.shift_msgs(0)[0][1])
     return e1 or e2
 
 
@@ -104,7 +106,7 @@ def probe(hint):
 
         notes.append(step("①", "基线：现行路由 Master Key Shift +2",
                           "两个小灯都不亮；电脑发的 C4 升高 2 个半音",
-                          lambda: (sx(kbd_auto.shift_msgs(2)[0][1]), play(h))))
+                          lambda: (sx(juno_p.shift_msgs(2)[0][1]), play(h))))
         notes.append(step("②", "面板移调 Transpose Value +2（Setup 01 00 00 12）",
                           "[TRANSPOSE] 小灯亮、屏幕显示 +2；琴上按键升 2 个半音",
                           lambda: (sx(dt1(ADDR_TRANSPOSE, [NEUTRAL + 2])),
@@ -121,7 +123,7 @@ def probe(hint):
                                    time.sleep(0.5), pc(87, 64, 0))))
         notes.append(step("⑥", "Master Key Shift +2：断电重启后记不记得",
                           "下面先发 +2，再给琴断电重启；重启后回车发一个 C4",
-                          lambda: sx(kbd_auto.shift_msgs(2)[0][1])))
+                          lambda: sx(juno_p.shift_msgs(2)[0][1])))
         ask("    现在给 JUNO 断电、开机，等它完全启动后回车（发一个 C4）…")
         play(h)
         notes.append(ask("    结果：C4 音高正常=不记忆；升高 2 个半音=写进了"
@@ -168,14 +170,15 @@ def monitor(sec):
             except queue.Empty:
                 continue
             n += 1
-            if st == 0xB0 and d1 in (kbd_auto.JUNO_SHIFT_CC,
-                                     kbd_auto.AX_SHIFT_CC):
-                tag = "JUNO " if d1 == kbd_auto.JUNO_SHIFT_CC else "AX-09"
+            jcc = juno_p.MANIFEST["shift"]["cc"]
+            acc = ax_p.MANIFEST["shift"]["cc"]
+            if st == 0xB0 and d1 in (jcc, acc):
+                tag = "JUNO " if d1 == jcc else "AX-09"
                 print("+%6.2fs  CC%-2d=%-3d  %s %+d 半音" % (
                     t, d1, d2, tag, d2 - kbd_auto.SHIFT_CC_ZERO),
                     flush=True)
-            elif st in (0x90, 0x80) and (d1 in kbd_auto.SHIFT_NOTES
-                                         or d1 in kbd_auto.AX_SHIFT_NOTES):
+            elif st in (0x90, 0x80) and (d1 in juno_p.MANIFEST["shift"]["notes"]
+                                         or d1 in ax_p.MANIFEST["shift"]["notes"]):
                 print("+%6.2fs  %s %s" % (
                     t, kbd_auto.note_name(d1),
                     "按" if st == 0x90 and d2 else "抬"), flush=True)

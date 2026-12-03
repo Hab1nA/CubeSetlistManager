@@ -577,7 +577,9 @@ def test_load_slots_rejects_bad_types(tmp_path):
                  ' "63": {"pc": 1, "msb": null}, "64": {"pc": true}}}',
                  encoding="utf-8")
     import kbd_auto
-    slots = kbd_auto.load_slots(str(tmp_path / "x.cpr"))
+    from plugins import juno_ds88 as juno_p
+    slots = kbd_auto.load_slots(str(tmp_path / "x.cpr"),
+                                legacy=juno_p.MANIFEST["legacyNotes"])
     # pc 类型洞全弃；msb:null 视为未提供（保留条目，映射语义=无 MSB）；
     # 旧号（60-69）读入升八度（2026-11-09 触发音锚点 +12）
     assert set(slots) == {72, 75}
@@ -589,9 +591,10 @@ def test_tone_switcher_loop_survives_exception(monkeypatch):
     """发送线程裸 while True 曾被单次异常静默毒杀（音色/移调全场
     失效零日志）：现异常就地吞掉进日志，线程存活继续消费。"""
     import kbd_auto
+    from plugins import juno_ds88 as juno_p
     results = []
     sw = kbd_auto.ToneSwitcher(
-        dict(kbd_auto.DEFAULT_JUNO), lambda m: None,
+        juno_p.Instrument(), dict(juno_p.MANIFEST["defaults"]), lambda m: None,
         on_result=lambda d, e: results.append((d, e)))
     calls = {"n": 0}
 
@@ -648,7 +651,7 @@ def test_title_load_off_main_thread():
     assert "def _adopted_load" in src
     body = _slice(src, "def _adopt", "def _tick_banner")
     assert "_load_gen" in body
-    assert "load_slots(path, point_id=pid)" in body
+    assert "self._load_inst_slots(path, pid)" in body
     redict = _slice(src, 'if op == "redict"', 'if op == "move"')
     assert "threading.Thread(target=run" in redict
 

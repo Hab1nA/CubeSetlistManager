@@ -124,7 +124,7 @@ input:focus-visible, select:focus-visible {
   align-items: flex-start; gap: var(--s2); }   /* 高控件顶对齐：标题文字顶=16 */
 .card h3 .h3-note { margin-left: auto; margin-top: 3px; font-size: var(--f-xs);
   font-weight: 400; color: var(--dim); }
-.card h3 .tgl { margin-left: auto; }
+.card h3 .tgl, .card h3 .btn { margin-left: auto; }
 .card h3 .h3-note + .tgl, .card h3 .tgl + .h3-note { margin-left: 0; }
 .lbl { font-size: var(--f-xs); letter-spacing: .14em; color: var(--dim); }
 .badge { font-size: var(--f-xs); color: var(--dim); background: var(--sur-2);
@@ -579,6 +579,23 @@ input.invalid { border-color: var(--err) !important; }
   white-space: nowrap; }   /* 长值省略：值当前均为有界短文案，防将来顶破卡 */
 .kv .v.on { color: var(--ok); }
 .kv .v.off { color: var(--dim); }
+/* 乐器页「乐器插件」栏：每插件一张卡；卡内行=插件声明的 label/value
+   （统一规范），来源徽与删除钮由宿主统一放在卡头 */
+.inst-cards { display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--s3); align-items: stretch; }
+.inst-card { background: var(--sur-2); border: 1px solid var(--line);
+  border-radius: 10px; padding: var(--s3); margin: 0; height: 100%;
+  display: flex; flex-direction: column; }
+.inst-card-head { display: flex; align-items: center; gap: var(--s2);
+  margin-bottom: var(--s2); }
+.inst-card-name { font-size: var(--f-md); font-weight: 700; }
+.inst-card-head .inst-del { margin-left: auto; flex: none; }
+.inst-card .kv { font-size: var(--f-xs); padding: 3px 0; min-height: 22px; }
+.inst-card .kv .v { min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; max-width: 72%; }
+.inst-err { overflow-wrap: anywhere; }
+.inst-err { grid-column: 1 / -1; margin: 0; }
 .kv .v.warn { color: var(--warn); }
 .mr-cell { display: flex; align-items: center; gap: 8px; }
 .mr-banner { display: flex; justify-content: space-between; align-items: center;
@@ -634,22 +651,27 @@ input.invalid { border-color: var(--err) !important; }
 #p-pedal { padding-bottom: 84px; }   /* 页脚 sticky 条预留，与 kbd/vj/settings 一致 */
 
 /* ---- 键盘页 ---- */
-/* 状态卡：当前曲音色配置一对大数字 + 最近切换，替代散乱 pill 行 */
-.stat-pair { display: flex; gap: var(--s6); margin-top: var(--s1); }
+/* 状态卡：当前曲音色配置 → 每件乐器一对大数字（插件数不限，横向放不下
+   整体换行，乐器名不在词中断行）+ 最近切换 */
+.stat-pair { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s6);
+  margin-top: var(--s1); }
 .stat-pair span { display: flex; align-items: baseline; gap: 4px;
+  white-space: nowrap;
   font-size: var(--f-lg); font-weight: 700;
   font-variant-numeric: tabular-nums; }
 .stat-pair span.has b { color: var(--ok); }
 .stat-pair i { font-style: normal; font-size: var(--f-xs);
-  color: var(--dim); font-weight: 400; }
+  color: var(--dim); font-weight: 400; white-space: nowrap; }
 .cards2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 
 .card .field { margin-bottom: var(--s2); }
 .card .field:last-child { margin-bottom: 0; }
 .slotcard { margin-top: 14px; }   /* 下距由 page-foot margin 主导 */
-/* 全局移调：两琴两列，列内音符卡与 VJ 触发槽位同款（.slot.vj-cell 复用，
-   hover 动画/键帽/字号全部一致） */
-.shift-cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s4); }
+/* 全局移调：每台乐器一列（插件数不限，宽屏一排、窄屏自动换行），列内
+   音符卡与 VJ 触发槽位同款（.slot.vj-cell 复用，hover 动画/键帽/字号一致） */
+.shift-cols { display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--s4); }
 .shift-col { min-width: 0; }
 /* 列头：乐器名 · 当前移调 · 归零。当前值常驻右对齐（位置固定不跳）；非零用
    警示色=非默认值（与时长「手动黄」同语义），原调走暗色不抢眼。
@@ -764,7 +786,7 @@ input.invalid { border-color: var(--err) !important; }
 
 /* ---- VJ / 设置页 ---- */
 .card + .card { margin-top: 14px; }
-.cards2 .card, .stat-cards .card, .pedal-grid .card { margin: 0; }
+.cards2 .card, .stat-cards .card, .pedal-grid .card, .inst-cards .card { margin: 0; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr;
   gap: var(--s3) var(--s4); }
 .kv .v.err { color: var(--err); }

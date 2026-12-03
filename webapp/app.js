@@ -278,7 +278,7 @@ const PAGE_REFRESH = {
     refreshKbdDetail();
   },
   pedal: () => { refreshPedal(true); refreshPedalDevices(); },
-  kbd: () => refreshKbd(),
+  kbd: () => { refreshKbd(); refreshInstCards(); },
   vj: () => refreshVj(true),
   settings: () => { refreshSettings(); refreshMr(); },
 };
@@ -1267,9 +1267,12 @@ function selectSong(rowKey, base, ptId, src) {
   if (recInst) stopRecord();     // 录制目标定格在开始时的曲，换选即弃
   if (plSel !== base) {
     plSel = base;
-    ptSel = null;
-    ptProj = null;              // 定位点半边同清：ptcmd 全以 ptProj 定向，
-                                // 停在旧曲上=对旧曲误写（时序红队 P1）
+    dtLoadingSince = 0;            // 新目标：快速自拉从 90ms 重新起步
+    // 点行选中即落目标：首个 /kbd 直接查点段。旧路先查宿主段=白跑一轮
+    // 装载，且旧响应晚到会闪「映射不可用」。点数据未到/点已删由
+    // editKey 的存活校验回落宿主（refreshPoints 随后仍会校正）
+    ptProj = ptId ? base : null;
+    ptSel = ptId || null;
     // 数据在途时先清面板；dataset.sig 必须一并清：否则差量守卫见
     // 「签名同」跳过重绘（探针 p1 实证）
     dtKbd = null;
@@ -1277,11 +1280,7 @@ function selectSong(rowKey, base, ptId, src) {
     updateDtBadge();
     $("#dt-kbd-stat").textContent = "映射装载中…";
     $("#dt-title").textContent = "曲目详情 · 装载中…";
-    for (const id of ["dt-slots", "dt-axslots"]) {
-      const el = $("#" + id);
-      el.innerHTML = "";
-      delete el.dataset.sig;
-    }
+    clearDtSlots();
     const pl = $("#pt-list");
     pl.innerHTML = "";
     delete pl.dataset.sig;
@@ -1294,7 +1293,10 @@ function selectSong(rowKey, base, ptId, src) {
     refreshKbdDetail();
   } else {
     markPlSel();
-    if (ptSelPending !== null) refreshPoints();   // 同曲换点：进编辑
+    if (ptSelPending !== null) {   // 同曲换点：进编辑
+      dtLoadingSince = 0;          // 新点映射首次装载：快速自拉重新起步
+      refreshPoints();
+    }
   }
   // 播完行为卡随选中装载：即时读现缓存 + 拉最新（编辑中的未保存改动
   // 由 endBehDirty 拦下回填，防静默重置）
@@ -1388,7 +1390,7 @@ let ptProj = null, ptData = null, ptSel = null, ptCap = null;
 // 否则=宿主工程级；ptSel 悬空（点被删）自动回落宿主
 function editKey() {
   if (ptSel !== null && ptProj === plSel) {
-    const dd = ptData[ptProj];
+    const dd = ptData && ptData[ptProj];   // 选中瞬间点数据未到：回落宿主
     if (dd && dd.points.some(p => p.id === ptSel))
       return "pt:" + plSel + "#" + ptSel;
   }
@@ -1770,7 +1772,7 @@ function fallbackCopy(txt, msg) {
   ta.remove();
 }
 
-// ================= 四页表单（踩钉/键盘/VJ/设置）=================
+// ================= 四页表单（控制/乐器/视频/设置）=================
 const $v = id => $(id).value;
 
 // ---- 踩钉（六项绑定表 + 学习/清除 + 设备枚举 + 页面静音）----
@@ -2081,7 +2083,7 @@ $("#pd-reload").addEventListener("click", () => {
   refreshPedalDevices();
 });
 
-// ---- 键盘自动化（键盘页=全局端口/移调只读；曲目映射在编排页详情面板）----
+// ---- 键盘自动化（乐器页=全局端口/移调只读；曲目映射在编排页详情面板）----
 let kbData = null, kbPortsInit = false;
 let recTimer = null;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A",
@@ -2097,6 +2099,7 @@ const noteName = n => NOTE_NAMES[n % 12] + (Math.floor(n / 12) - 2);
 // 不吃 portStatus 3s 快照的陈旧 pos 窗）
 function fillPortSel(id, list, hintKey, devHint) {
   const sel = $("#" + id);
+  if (!sel) return;   // 插件声明单向口（ports.in/out=false）不建该下拉
   const entries = (kbData.ports || {})[list] || [];
   const names = entries.map(e => e.name);
   const sig = id + ":" + entries.map(e => e.name + "#" + e.dev).join("|")
@@ -2161,6 +2164,7 @@ function fillPortSel(id, list, hintKey, devHint) {
 }
 function portSelVal(id, hint, pos) {   // 选中当前配置对应的候选
   const sel = $("#" + id);
+  if (!sel) return;                    // 单向口插件无该下拉（见 fillPortSel）
   const entries = (kbData.ports || {})[sel.dataset.list] || [];
   if (hint) {
     let i = pos > 1 ? entries.findIndex(e => e.name === hint
@@ -2170,9 +2174,151 @@ function portSelVal(id, hint, pos) {   // 选中当前配置对应的候选
   }
   sel.value = "-1";
 }
+// 乐器页全部由 /kbd 的 defs（插件声明）驱动：新增乐器插件零前端改动。
+// 端口卡/计数/移调列在 defs 变化时重建（签名守卫），其余每拍只刷状态。
+function instDefs() {
+  return (kbData && kbData.defs) || [];
+}
+function instLive(id) {
+  return ((kbData && kbData.insts) || {})[id] || {};
+}
+function instElId(id, side, suf) {
+  return "kb-" + id + "-" + side + (suf || "");
+}
+let kbPortsRebuilt = false;   // defs 变化重建过端口卡：回填选中不许跳过
+function buildInstPorts() {
+  const box = $("#inst-ports");
+  const defs = instDefs();
+  const sig = defs.map(d => d.id + ":" + d.name + ":"
+      + JSON.stringify(d.ports)).join("|");
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  kbPortsRebuilt = true;
+  box.innerHTML = "";
+  defs.forEach(def => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h = document.createElement("h3");
+    h.textContent = def.name + " 端口";
+    card.appendChild(h);
+    [["in", "输入"], ["out", "输出"]].forEach(([side, label]) => {
+      if (def.ports && def.ports[side] === false) return;
+      const f = document.createElement("div");
+      f.className = "field";
+      const lab = document.createElement("label");
+      lab.htmlFor = instElId(def.id, side);
+      lab.textContent = label;
+      const st = document.createElement("span");
+      st.className = "f-st off";
+      st.id = instElId(def.id, side, "-st");
+      st.textContent = "未接";
+      lab.appendChild(st);
+      const sel = document.createElement("select");
+      sel.id = instElId(def.id, side);
+      f.append(lab, sel);
+      card.appendChild(f);
+    });
+    box.appendChild(card);
+  });
+}
+function buildInstCounts() {
+  const box = $("#inst-counts");
+  const defs = instDefs();
+  const sig = defs.map(d => d.id + ":" + d.name + ":" + d.slots.join("-"))
+      .join("|");
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = "";
+  defs.forEach(def => {
+    const sp = document.createElement("span");
+    const b = document.createElement("b");
+    b.id = "inst-n-" + def.id;
+    b.textContent = "0";
+    const total = def.slots[1] - def.slots[0] + 1;
+    const i = document.createElement("i");
+    i.textContent = def.name;
+    sp.append(b, document.createTextNode("/" + total), i);
+    box.appendChild(sp);
+  });
+}
+function shiftWord(d) {
+  return d === -1 ? "降半音" : d === 1 ? "升半音"
+      : d === -12 ? "降八度" : d === 12 ? "升八度"
+      : (d > 0 ? "+" : "") + d;
+}
+function buildInstShift() {
+  const defs = instDefs().filter(d => d.shift);
+  const card = $("#inst-shift-card");
+  card.hidden = !defs.length;
+  const cols = $("#inst-shift-cols");
+  const sig = defs.map(d => d.id + ":" + d.name + ":"
+      + JSON.stringify(d.shift)).join("|");
+  if (cols.dataset.sig === sig) return;
+  cols.dataset.sig = sig;
+  cols.innerHTML = "";
+  defs.forEach(def => {
+    const col = document.createElement("div");
+    col.className = "shift-col";
+    const head = document.createElement("div");
+    head.className = "shift-head";
+    const lb = document.createElement("span");
+    lb.className = "lbl";
+    lb.textContent = def.name;
+    const val = document.createElement("span");
+    val.className = "shift-val off";
+    val.id = "kb-shift-" + def.id;
+    val.textContent = "原调";
+    const zero = document.createElement("button");
+    zero.type = "button";
+    zero.className = "btn ghost xs";
+    zero.textContent = "归零";
+    zero.title = "移调归零；下次定位或播放时按时间线恢复";
+    zero.addEventListener("click", () => shiftSend(def.id, 0));
+    head.append(lb, val, zero);
+    const cc = document.createElement("div");
+    cc.className = "shift-cc";
+    cc.appendChild(document.createTextNode("控制器 CC" + def.shift.cc + " "));
+    const dim = document.createElement("span");
+    dim.className = "dim";
+    dim.textContent = "· " + def.shift.zero + " = 原调 · 范围 ±"
+        + def.shift.limit + " 半音";
+    cc.appendChild(dim);
+    const grid = document.createElement("div");
+    grid.className = "slot-grid vj-grid";
+    def.shift.notes.forEach(([note, delta]) => {
+      const cell = document.createElement("div");
+      cell.className = "slot vj-cell shift-cell";
+      cell.setAttribute("role", "button");
+      cell.tabIndex = 0;
+      cell.title = "向 " + def.name + " 发送一次" + shiftWord(delta);
+      const n = document.createElement("span");
+      n.className = "s-note";
+      n.textContent = noteName(note);
+      const p = document.createElement("span");
+      p.className = "s-pc";
+      p.textContent = shiftWord(delta);
+      cell.append(n, p);
+      const act = () => shiftSend(def.id, delta);
+      cell.addEventListener("click", act);
+      kbdRow(cell, act, null, true);
+      // ←→=四格间移焦：放行会落到全局快捷键（←→ 在任何页面都切歌）
+      cell.addEventListener("keydown", e => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        e.stopPropagation();
+        const sibs = [...cell.parentElement.children];
+        const t = sibs[sibs.indexOf(cell) + (e.key === "ArrowLeft" ? -1 : 1)];
+        if (t) t.focus();
+      });
+      grid.appendChild(cell);
+    });
+    col.append(head, cc, grid);
+    cols.appendChild(col);
+  });
+}
 function renderKbdPorts(force) {
-  const ps = kbData.portStatus || {};
-  // 接驳状态徽：配置的口名在候选中出现且命中第几个（同名多口消歧）
+  buildInstPorts();
+  const ps = (kbData && kbData.portStatus) || {};
   const setSt = (id, s) => {
     const el = $("#" + id);
     if (!el) return;
@@ -2181,45 +2327,45 @@ function renderKbdPorts(force) {
         ? "已接" + (s.total > 1 ? " · 第" + s.pos + "口" : "") : "未接";
     el.className = "f-st " + (on ? "on" : "off");
   };
-  setSt("kb-jin-st", ps.junoIn);
-  setSt("kb-jout-st", ps.junoOut);
-  setSt("kb-ain-st", ps.axIn);
-  setSt("kb-aout-st", ps.axOut);
-  // 选项层每轮刷新（自带签名守卫+选中身份保留）；回填已存配置仅 force
-  fillPortSel("kb-jin", "in", kbData.junoIn, kbData.junoInDev);
-  fillPortSel("kb-jout", "out", kbData.junoOut, kbData.junoOutDev);
-  fillPortSel("kb-ain", "in", kbData.axIn, kbData.axInDev);
-  fillPortSel("kb-aout", "out", kbData.axOut, kbData.axOutDev);
-  if (!force && kbPortsInit) return;
-  portSelVal("kb-jin", kbData.junoIn, (ps.junoIn || {}).pos);
-  portSelVal("kb-jout", kbData.junoOut, (ps.junoOut || {}).pos);
-  portSelVal("kb-ain", kbData.axIn, (ps.axIn || {}).pos);
-  portSelVal("kb-aout", kbData.axOut, (ps.axOut || {}).pos);
+  instDefs().forEach(def => {
+    const live = instLive(def.id);
+    const st = ps[def.id] || {};
+    fillPortSel(instElId(def.id, "in"), "in", live.in, live.inDev);
+    fillPortSel(instElId(def.id, "out"), "out", live.out, live.outDev);
+    setSt(instElId(def.id, "in", "-st"), st.in);
+    setSt(instElId(def.id, "out", "-st"), st.out);
+  });
+  if (!force && kbPortsInit && !kbPortsRebuilt) return;
+  kbPortsRebuilt = false;   // 回填过：新卡的选中已与已存配置一致
+  instDefs().forEach(def => {
+    const live = instLive(def.id);
+    const st = ps[def.id] || {};
+    portSelVal(instElId(def.id, "in"), live.in, (st.in || {}).pos);
+    portSelVal(instElId(def.id, "out"), live.out, (st.out || {}).pos);
+  });
   kbPortsInit = true;
 }
 function renderKbdStatus() {
-  // 状态卡：当前曲名 + 音色配置计数（有配置才亮）+ 最近切换（无则占位）
-  const jn = $("#kb-juno-n"), ax = $("#kb-ax-n"), last = $("#kb-last");
-  if (!jn) return;
+  // 状态卡：当前曲名 + 各琴音色配置计数（有配置才亮）+ 最近切换
+  const last = $("#kb-last");
+  if (!last) return;
   const song = $("#kb-song");
-  if (song) {
-    const nm = kbData && kbData.editSong && kbData.editSong.name;
-    song.textContent = nm || "—";
-    song.classList.toggle("dim", !nm);
-    marquee(song);
-  }
-  if (kbData.counts) {
-    jn.textContent = kbData.counts.juno;
-    ax.textContent = kbData.counts.ax;
-    jn.parentNode.classList.toggle("has", !!kbData.counts.juno);
-    ax.parentNode.classList.toggle("has", !!kbData.counts.ax);
-  } else {
-    jn.textContent = "—";
-    ax.textContent = "—";
-  }
+  const nm = kbData && kbData.editSong && kbData.editSong.name;
+  song.textContent = nm || "—";
+  song.classList.toggle("dim", !nm);
+  marquee(song);
+  buildInstCounts();
+  instDefs().forEach(def => {
+    const b = $("#inst-n-" + def.id);
+    if (!b) return;
+    const n = instLive(def.id).count | 0;
+    b.textContent = n;
+    b.parentNode.classList.toggle("has", !!n);
+  });
   last.textContent = kbData.lastResult || "—";
   last.classList.toggle("dim", !kbData.lastResult);
   marquee(last);
+  buildInstShift();
   renderKbdShift();
 }
 
@@ -2341,11 +2487,19 @@ async function cardRecord(div, inst, note) {
   if (recPend) return;                          // start 在途：不重入
   const key0 = editKey(), es0c = es;
   recPend = inst;
+  // 打开输入口可能慢（设备未连/口被占，实测 3s 级）：先给可见反馈，
+  // 失败/停止时清掉（节点可能被差量重绘换掉，写前查 isConnected）
+  const pendSub = div.querySelector(".s-sub");
+  if (pendSub) pendSub.textContent = "正在打开输入口…";
+  const clearPend = () => {
+    if (pendSub && div.isConnected) pendSub.textContent = "";
+  };
   post("/kbdrecord", {inst}).then(j => {
     recPend = null;
-    if (!j.ok) return;
+    if (!j.ok) { clearPend(); return; }
     if (editKey() !== key0) {                   // 在途窗口换曲/换点：即刻撤销
       post("/kbdrecord", {inst, stop: true});
+      clearPend();
       toast("录制已取消：目标曲已变化", "err");
       return;
     }
@@ -2353,7 +2507,7 @@ async function cardRecord(div, inst, note) {
     recNote = note;
     recCap = null;
     recCard = div;
-    const src = inst === "ax" ? es0c.axSlots : es0c.slots;
+    const src = (es0c.slots || {})[inst] || {};
     const snap = {};
     Object.keys(src || {}).forEach(k => snap[Number(k)] = {...src[k]});
     recCtx = {key: key0, slots: snap};
@@ -2408,7 +2562,7 @@ function slotRow(note, slot, inst) {
         toast("映射未就绪", "err");
         return;
       }
-      const slots = {...(inst === "ax" ? es.axSlots : es.slots)};
+      const slots = {...(((es.slots || {})[inst]) || {})};
       delete slots[note];
       post("/slotset", {inst, slots, songKey: editKey()}).then(j => {
         if (j.ok) toast(noteName(note) + " 已清除");
@@ -2468,6 +2622,54 @@ function buildSlots(el, slots, from, to, inst) {
     }
   }
 }
+// 编排页详情：乐器栏由 defs 驱动；容器 id 约定 dt-slots-<id>。
+// defs 变化时重建标签+网格容器（签名守卫），异常态清空时连签名一并清。
+function clearDtSlots() {
+  const wrap = $("#dt-inst-wrap");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  delete wrap.dataset.sig;
+}
+function buildInstSlotGrids(defs) {
+  const wrap = $("#dt-inst-wrap");
+  const sig = defs.map(d => d.id + ":" + d.name + ":" + d.slots.join("-"))
+      .join("|");
+  if (wrap.dataset.sig === sig) return;
+  wrap.dataset.sig = sig;
+  wrap.innerHTML = "";
+  if (!defs.length) {   // 零插件：卡片不留白，给出与插件栏同款空态
+    const p = document.createElement("div");
+    p.className = "empty-state sm";
+    p.textContent = "未装载任何乐器插件";
+    wrap.appendChild(p);
+    return;
+  }
+  defs.forEach(def => {
+    const lb = document.createElement("div");
+    lb.className = "lbl dt-inst";
+    lb.textContent = def.name;
+    const g = document.createElement("div");
+    g.className = "slot-grid";
+    g.id = "dt-slots-" + def.id;
+    wrap.append(lb, g);
+  });
+}
+// 映射装载中自拉：旧路只靠 1.5s 页轮询兜底（首答 loading 后的收尾
+// setTimeout 在提前 return 之后=死代码），用户实测每选一首等 1~2s。
+// 90ms 起步快速收口，1.5s 后放慢到 400ms，8s 放弃交给页轮询。
+// 放弃置 -1 哨兵：页轮询每拍重进 loading 分支不得重置基准——
+// 否则 8s 放弃形同虚设，90ms 自拉永续打向主线程；换曲/换点归零重启。
+let dtRetryTimer = 0, dtLoadingSince = 0;
+function scheduleDtRetry() {
+  clearTimeout(dtRetryTimer);
+  if (!pageOn("setlist")) return;
+  if (!dtLoadingSince) dtLoadingSince = Date.now();
+  const waited = Date.now() - dtLoadingSince;
+  if (waited > 8000) { dtLoadingSince = -1; return; }
+  dtRetryTimer = setTimeout(() => {
+    if (pageOn("setlist")) refreshKbdDetail();
+  }, waited < 1500 ? 90 : 400);
+}
 async function refreshKbdDetail() {
   if (!plSel) {
     dtKbd = null;
@@ -2488,13 +2690,11 @@ async function refreshKbdDetail() {
       $("#dt-kbd-stat").textContent = es0 && es0.loading
           ? "映射装载中…" : "映射不可用，曲目不在素材库";
       // 陈旧响应/异常态不同帧渲染：同步清槽位，防旧曲槽卡残留可点
-      //（dataset.sig 一并清：差量守卫见「签名同」会跳过重建=槽位卡
+      //（数据集签名一并清：差量守卫见「签名同」会跳过重建=槽位卡
       // 永久空白，同数据回填也救不回）
-      for (const id of ["dt-slots", "dt-axslots"]) {
-        $("#" + id).textContent = "";
-        delete $("#" + id).dataset.sig;
-      }
+      clearDtSlots();
       updateDtBadge();
+      if (es0 && es0.loading) scheduleDtRetry();   // 目标已换：拉新键
       return;
     }
     if (es0.loading) {
@@ -2504,25 +2704,28 @@ async function refreshKbdDetail() {
       // pt:A#2）时旧网格属他点：仍须清，防串点残留可点
       if (dtKbd && dtKbd.editSong.key !== es0.key) {
         dtKbd = null;
-        for (const id of ["dt-slots", "dt-axslots"]) {
-          $("#" + id).textContent = "";
-          delete $("#" + id).dataset.sig;
-        }
+        clearDtSlots();
       }
       $("#dt-kbd-stat").textContent = "映射装载中…";
       updateDtBadge();
+      scheduleDtRetry();
       return;
     }
+    dtLoadingSince = 0;
     dtKbd = d;
     const es = es0;
-    // 仅异常态提示（装载中/不可用）；正常态不显计数（画蛇添足已删）
-    $("#dt-kbd-stat").textContent = es.loading ? "映射装载中…" : "";
-    buildSlots($("#dt-slots"), es.slots, 72, 81, "juno");
-    buildSlots($("#dt-axslots"), es.axSlots, 84, 89, "ax");
+    $("#dt-kbd-stat").textContent = "";   // 正常态不显计数（装载中已提前返回）
+    // defs=[] 是有效状态（插件被删光），不得回落到陈旧的本地 kbData；
+    // 仅旧宿主缺字段时才用本地清单兜底
+    const defs = Array.isArray(d.defs) ? d.defs : instDefs();
+    buildInstSlotGrids(defs);
+    defs.forEach(def => {
+      const g = $("#dt-slots-" + def.id);
+      if (!g) return;
+      buildSlots(g, (es.slots || {})[def.id], def.slots[0], def.slots[1],
+                 def.id);
+    });
     updateDtBadge();
-    // 任意曲首答 loading（后台装载中）：短暂自拉直到数据就位
-    if (es.loading && pageOn("setlist"))
-      setTimeout(() => { if (pageOn("setlist")) refreshKbdDetail(); }, 700);
   } catch { /* 瞬断 */ }
 }
 
@@ -2606,42 +2809,26 @@ function fmtShift(n) {
   return (n > 0 ? "+" : "") + n + " 半音";
 }
 function renderKbdShift() {
-  const paint = (id, v) => {
-    const el = $("#" + id);
+  instDefs().forEach(def => {
+    const el = $("#kb-shift-" + def.id);
     if (!el) return;
+    const v = instLive(def.id).shift | 0;
     el.textContent = fmtShift(v);
     el.classList.toggle("off", !v);
-  };
-  paint("kb-jshift", (kbData && kbData.junoShift) | 0);
-  paint("kb-ashift", (kbData && kbData.axShift) | 0);
+  });
 }
 function shiftSend(inst, delta) {
   return post("/shift", {inst, delta})
       .then(j => { if (j._st === 200) refreshKbd(); });
 }
-$$("#p-kbd .shift-cell").forEach(cell => {
-  const act = () => shiftSend(cell.dataset.inst, Number(cell.dataset.delta));
-  cell.addEventListener("click", act);
-  kbdRow(cell, act, null, true);
-  // ←→=四格间移焦：放行会落到全局快捷键（←→ 在任何页面都切歌）
-  cell.addEventListener("keydown", e => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    e.stopPropagation();
-    const sibs = [...cell.parentElement.children];
-    const t = sibs[sibs.indexOf(cell) + (e.key === "ArrowLeft" ? -1 : 1)];
-    if (t) t.focus();
-  });
-});
-$$("#p-kbd [data-zero]").forEach(b =>
-  b.addEventListener("click", () => shiftSend(b.dataset.zero, 0)));
 $("#kb-save").addEventListener("click", async () => {
   if (!kbData) {              // /kbd 未装载（启动期 504 等）：裸取会抛
-    toast("键盘配置未装载，稍候重试", "err");
+    toast("乐器配置未装载，稍候重试", "err");
     return;
   }
   const pick = (id, hint, dev) => {
     const sel = $("#" + id);
+    if (!sel) return {name: hint, dev: dev || 0};   // 单向口插件无该下拉
     const i = Number(sel.value);
     if (sel.value === "-1" || sel.value === "" || isNaN(i))
       // 幽灵项/空值：保名保序号（hint 未配置时为空=停用，不误绑第一口）
@@ -2650,17 +2837,17 @@ $("#kb-save").addEventListener("click", async () => {
     const e = entries[i];
     return e ? {name: e.name, dev: e.dev} : {name: hint, dev: dev || 0};
   };
-  const jin = pick("kb-jin", kbData.junoIn, kbData.junoInDev),
-        jout = pick("kb-jout", kbData.junoOut, kbData.junoOutDev),
-        ain = pick("kb-ain", kbData.axIn, kbData.axInDev),
-        aout = pick("kb-aout", kbData.axOut, kbData.axOutDev);
-  const r = await post("/kbdset", {
-    junoIn: jin.name, junoInDev: jin.dev,
-    junoOut: jout.name, junoOutDev: jout.dev,
-    axIn: ain.name, axInDev: ain.dev,
-    axOut: aout.name, axOutDev: aout.dev});
+  const insts = {};
+  instDefs().forEach(def => {
+    const live = instLive(def.id);
+    const i = pick(instElId(def.id, "in"), live.in, live.inDev);
+    const o = pick(instElId(def.id, "out"), live.out, live.outDev);
+    insts[def.id] = {in: i.name, inDev: i.dev,
+                     out: o.name, outDev: o.dev};
+  });
+  const r = await post("/kbdset", {insts});
   if (r.ok) {
-    toast("键盘端口已应用");
+    toast("乐器端口已应用");
     refreshKbd(true);
   }
 });
@@ -2858,14 +3045,21 @@ const portOk = id => {
   const v = Number($("#" + id).value);
   return Number.isInteger(v) && v >= 1 && v <= 65535;
 };
-// 启动音符撞翻谱音符（48/49 翻页、72–81 设备槽位）就会被本模块先截走、
-// 翻谱动作静默丢失——后端同表拒绝，前端先标红给出原因
-const TURN_NOTES = new Set([48, 49, ...Array.from({length: 10}, (_, i) => 72 + i)]);
+// 启动音符撞翻谱口消费者（翻页命令 + 各乐器槽位音符）会被本模块先截走、
+// 翻谱动作静默丢失——撞号集由 /settings 的 score.reserved 下发（随乐器
+// 插件声明变化），未装载时回落随包两件的占用；后端同表拒绝
+let scoreReserved = new Set([48, 49,
+    ...Array.from({length: 10}, (_, i) => 72 + i)]);
+function setScoreReserved(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  scoreReserved = new Set(list.filter(n => Number.isInteger(n)));
+}
 const scoreNoteOk = () => {
   const raw = $("#st-score-note").value.trim();
   if (raw === "") return false;           // 空=0 会落成永远发不出的音符
   const v = Number(raw);
-  return Number.isInteger(v) && v >= 0 && v <= 127 && !TURN_NOTES.has(v);
+  return Number.isInteger(v) && v >= 0 && v <= 127
+      && !scoreReserved.has(v);
 };
 const scoreBarsOk = () => {
   const raw = $("#st-score-bars").value.trim();
@@ -2898,7 +3092,7 @@ function stDirty() {
   $("#st-dirty").hidden = !dirty;
   $("#st-save").disabled = dirty && !bad ? false : true;
   $("#st-save").title = badPort ? "端口须为 1-65535 的整数"
-      : badNote ? "启动音符须为 0-127 且避开 48/49 与 72-81（翻谱音符）"
+      : badNote ? "启动音符须为 0-127 且避开翻谱占用的音符"
       : badBars ? "预备小节须为 0-8 的整数" : "";
 }
 // ---- 底座切换：两底座各自记忆工程库/程序路径（后端 dawSettings 按底座
@@ -3109,6 +3303,105 @@ function renderScore(d, fields) {
   stScoreNote();
 }
 
+function instCardRows(def) {
+  // 卡片统一规范：恰好 4 行 label/value（插件用 MANIFEST.card 声明）；
+  // 未声明（旧插件）时由宿主生成同构 4 行兜底，保证所有卡片等高同构
+  if (Array.isArray(def.card) && def.card.length === 4) return def.card;
+  return [
+    {label: "音色音区", value: noteName(def.slots[0]) + "–"
+        + noteName(def.slots[1]) + "（" + (def.slots[1] - def.slots[0] + 1)
+        + " 槽）"},
+    {label: "移调", value: def.shift
+        ? "CC" + def.shift.cc + " ±" + def.shift.limit : "—"},
+    {label: "预载", value: def.preload != null ? "CC" + def.preload : "—"},
+    {label: "音色切换", value: "BS + PC"},
+  ];
+}
+async function refreshInstCards() {
+  // 乐器页「乐器插件」栏：每插件一张卡（标题/来源徽/插件声明行/删除），
+  // 装载错误逐条列出。纯状态展示，无表单脏态；签名守卫防每拍重建。
+  try {
+    const r = await fetch("/instruments");
+    if (!r.ok) return;
+    const d = await r.json();
+    const box = $("#inst-cards");
+    const sig = JSON.stringify([d.defs || [], d.errors || []]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    box.innerHTML = "";
+    (d.defs || []).forEach(def => {
+      const card = document.createElement("div");
+      card.className = "card inst-card";
+      const head = document.createElement("div");
+      head.className = "inst-card-head";
+      const name = document.createElement("span");
+      name.className = "inst-card-name";
+      name.textContent = def.name;
+      head.appendChild(name);
+      // 所有插件一视同仁：无内置/外部之分，卡片行尾均可删除
+      const del = document.createElement("button");
+      del.className = "btn ghost xs s-clear inst-del";
+      del.textContent = "删除插件";
+      del.title = "删除插件文件「" + (def.file || def.id) + "」并立即卸载";
+      del.addEventListener("click", ev => {
+        ev.stopPropagation();
+        armConfirm(del, () => pluginDelete(def.id), "确认删除？");
+      });
+      head.appendChild(del);
+      card.appendChild(head);
+      instCardRows(def).forEach(row => {
+        const kv = document.createElement("div");
+        kv.className = "kv";
+        const k = document.createElement("span");
+        k.className = "k";
+        k.textContent = row.label;
+        const v = document.createElement("span");
+        v.className = "v";
+        v.textContent = row.value;
+        v.title = row.value;
+        kv.append(k, v);
+        card.appendChild(kv);
+      });
+      box.appendChild(card);
+    });
+    (d.errors || []).forEach(err => {
+      const p = document.createElement("p");
+      p.className = "dim sm-txt inst-err";
+      p.textContent = err;
+      box.appendChild(p);
+    });
+    if (!(d.defs || []).length && !(d.errors || []).length) {
+      const p = document.createElement("p");
+      p.className = "dim sm-txt inst-err";
+      p.textContent = "未装载任何乐器插件";
+      box.appendChild(p);
+    }
+  } catch { /* 瞬断 */ }
+}
+
+async function pluginDelete(id) {
+  const j = await post("/plugins/delete", {id});
+  if (j.ok) {
+    toast("插件已删除");
+    refreshInstCards();
+    refreshKbd(true);
+  } else {
+    toast(j.error || "删除插件失败", "err");
+  }
+}
+$("#inst-import").addEventListener("click", async () => {
+  const p = await post("/pickdir", {kind: "py"});
+  if (p._st !== 200 || !p.path) return;  // 取消选择/宿主不支持：静默
+  const j = await post("/plugins/import", {path: p.path});
+  if (j.ok) {
+    toast("插件已导入并装载");
+    refreshInstCards();
+    refreshKbd(true);
+  } else {
+    toast(j.error || "导入插件失败", "err");
+  }
+});
+
 async function refreshSettings(force) {
   try {
     const d = await (await fetch("/settings")).json();
@@ -3118,6 +3411,7 @@ async function refreshSettings(force) {
     // （保存成功后的回读走 force=true 重抓基线）
     if (!force && stBase !== null && stSnap() !== stBase) return;
     renderScore(d.score, true);
+    setScoreReserved((d.score || {}).reserved);
     fillSel("st-clock", d.clockHint, d.ports || [], " · 未接入");
     fillSel("st-vj", d.vjHint, d.ports || [], " · 未接入");
     fillSel("st-kb", d.kbHint, d.ports || [], " · 未接入");
@@ -3210,7 +3504,7 @@ async function saveSettings() {
     return false;
   }
   if (scoreOn() && !scoreNoteOk()) {
-    toast("启动音符须为 0-127 且避开 48/49 与 72-81（翻谱音符）", "err");
+    toast("启动音符须为 0-127 且避开翻谱占用的音符", "err");
     return false;
   }
   if (scoreOn() && !scoreBarsOk()) {
@@ -3567,7 +3861,7 @@ setInterval(() => {
 }, 1500);
 setInterval(() => {
   if (pageOn("setlist")) { refreshPoints(); refreshKbdDetail(); }
-  if (pageOn("kbd")) refreshKbd();   // 状态行/移调徽标随切歌走
+  if (pageOn("kbd")) { refreshKbd(); refreshInstCards(); }   // 状态行/移调徽标随切歌走
 }, 1500);
 setInterval(() => { if (pageOn("pedal")) refreshPedal(); }, 1500);
 // 谱面服务器「上次信号」实时刷新：演出前就坐在设置页发测试音符看结果，
@@ -3593,4 +3887,5 @@ refreshKbd();
 refreshVj();
 refreshSettings();
 refreshMr();
+refreshInstCards();
 booted = true;

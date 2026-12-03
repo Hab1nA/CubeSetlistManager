@@ -32,6 +32,7 @@ import cpr_meta
 import daw_ctrl
 import dpi
 import hotspot
+import instruments
 import kbd_auto
 import mr_ctrl
 import mr_deploy
@@ -55,6 +56,10 @@ TX_NAMES = {"play": "播放", "pause": "暂停", "resume": "继续",
 # 点击）、切歌收尾线程与全停线程（归零）。「读现值→算新值→写回→提交」不加锁
 # 时两写者交错，琴上终态会与软件记账对不上
 _SHIFT_LOCK = threading.Lock()
+# 录制会话开关串行化：/kbdrecord 已移出 Tk 线程（midiInOpen 可阻塞 3s），
+# 换曲 stop 与在途 start 会在两个 HTTP 线程并发——不加锁时 stop 可能先
+# 执行、start 随后把会话（和输入口）重新挂上=换曲后录制口泄漏
+_KBD_REC_LOCK = threading.Lock()
 SHIFT_RESEND_SEC = 0.5      # JUNO 同值重发限流窗（Cubase 每次定位都补发同值）
 
 
@@ -63,22 +68,6 @@ def _shift_why(inst, total):
     if not total:
         return "%s 移调归零" % inst
     return "%s 全局移调 %+d 半音" % (inst, total)
-
-
-def panic_quiet_msgs(*cfgs):
-    """全停对琴的静音序列：CC123 All Notes Off → CC64=0 抬延音踏板 →
-    CC120 All Sound Off 兜底。每个配置发其全部 MIDI 通道（JUNO 走
-    patchCh/perfCh 两通道，AX 走 ch）。幂等无害，重复发不产生副作用。"""
-    out = []
-    for cfg in cfgs:
-        chs = ([cfg.get("patchCh", 1), cfg.get("perfCh", 16)]
-               if "perfCh" in cfg else [cfg.get("ch", 1)])
-        for ch in chs:
-            b = (ch - 1) & 0x0F
-            out.append(("short", 0xB0 | b | 123 << 8, 0))
-            out.append(("short", 0xB0 | b | 64 << 8, 0))
-            out.append(("short", 0xB0 | b | 120 << 8, 0))
-    return out
 
 
 def transport_blocked(action, tstate):
@@ -171,6 +160,57 @@ def _save_config(cfg):
 
 def _atomic_write(path, text):
     _ac.atomic_write(path, text, here=_HERE)
+
+
+def _inst_cfg(cfg, manifest):
+    """单台乐器的运行时配置：插件默认值 + config 段 + dev 归一。"""
+    out = dict(manifest["defaults"])
+    sec = cfg.get(manifest["configKey"])
+    if isinstance(sec, dict):
+        out.update(sec)
+    out["dev"] = kbd_auto.norm_dev(out.get("dev"))
+    return out
+
+
+def _migrate_config_aliases(cfg, plugins):
+    """旧别名键一次性迁移（如 ax09 段曾有的误写键 ax）：别名是旧版界面
+    保存的最近值，覆盖主键后删除别名并尝试落盘（幂等——落盘失败时内存
+    已合并，下次启动重跑同一合并结果）。返回迁移过的 configKey 列表。"""
+    moved = []
+    for pid, plugin in plugins.items():
+        m = instruments.manifest_of(pid, plugin)
+        if m is None:
+            continue    # 坏插件：绝不据此动用户配置
+        aliases = m.get("configAliases") or ()
+        # 删除式迁移的二次防线：装载期已校验，这里再挡坏形状/保留段/
+        # 自删，任何一条不合法就跳过该别名（绝不动用户配置）
+        if isinstance(aliases, str) or not isinstance(
+                aliases, (list, tuple, set, frozenset)):
+            continue
+        # set/frozenset 别名没有声明顺序：排序后再合并，避免多旧键同时
+        # 存在时最终值随进程哈希随机漂移
+        ordered = sorted(aliases, key=str) if isinstance(
+            aliases, (set, frozenset)) else aliases
+        for alias in ordered:
+            if (not isinstance(alias, str) or not alias
+                    or alias == m["configKey"]
+                    or alias in instruments._RESERVED_CONFIG):
+                continue
+            sec = cfg.get(alias)
+            if not isinstance(sec, dict):
+                continue
+            main = cfg.get(m["configKey"])
+            main = dict(main) if isinstance(main, dict) else {}
+            main.update(sec)
+            cfg[m["configKey"]] = main
+            del cfg[alias]
+            moved.append("%s→%s" % (alias, m["configKey"]))
+    if moved:
+        try:
+            _save_config(cfg)
+        except (ValueError, OSError, RuntimeError):
+            pass
+    return moved
 
 
 # ---- 文件日志（审计 #15：q 消费漏斗单点接入；专用线程异步落盘——
@@ -503,6 +543,10 @@ def _score_payload(app):
             "token": str(cfg.get("token") or ""),
             "note": ss.note if ss is not None else d["note"],
             "bars": ss.bars if ss is not None else d["bars"],
+            # 启动音符撞号集=翻谱口消费集（翻页命令 + 设备槽位 72-81）：
+            # 前端标红与后端校验同源
+            "reserved": sorted(getattr(ss, "reserved", None)
+                               or score_server.TURN_NOTES),
             "last": getattr(ss, "last", None)}
 
 
@@ -550,12 +594,29 @@ class App:
         # MIDI Remote 直控口名：空=用默认口名（与其它 hint 空=停用不同：
         # 直控无需配置即启用，口缺=动作失败报错）
         self.mr_hint = str(cfg.get("mrPortHint") or "")
-        self.jcfg = dict(kbd_auto.DEFAULT_JUNO)
-        self.jcfg.update(cfg.get("juno") or {})
-        self.jcfg["dev"] = kbd_auto.norm_dev(self.jcfg.get("dev"))
-        self.axcfg = dict(kbd_auto.DEFAULT_AX)
-        self.axcfg.update(cfg.get("ax09") or {})
-        self.axcfg["dev"] = kbd_auto.norm_dev(self.axcfg.get("dev"))
+        # 乐器插件注册表（随包与用户导入同为 <程序目录>/plugins 下的插件文件）：
+        # 一切乐器专属知识在插件文件里，App 只持运行时状态。装载/声明
+        # 冲突只降级记错（乐器页可见），不炸启动。
+        self.plugins, self._inst_errors = instruments.load_plugins()
+        # 撞号优先级仍按 MANIFEST.order 的确定性序（与界面顺序解耦）
+        self._inst_routes, _route_errs = instruments.build_routes(self.plugins)
+        self._inst_errors = self._inst_errors + _route_errs
+        # 界面/运行时顺序=用户导入顺序（config.instrumentOrder）；未记录
+        # 的随包/手工插件按装载器确定性序补末尾。所有 UI 都读这个 dict 序。
+        _ord = cfg.get("instrumentOrder")
+        self._inst_order = ([x for x in _ord if isinstance(x, str)]
+                            if isinstance(_ord, list) else [])
+        self.plugins, self._inst_order = instruments.order_by_import(
+            self.plugins, self._inst_order)
+        # 旧别名键（ax）一次性并入主键并落盘，之后只认 configKey
+        self._alias_moved = _migrate_config_aliases(cfg, self.plugins)
+        self.insts = {}
+        for pid, plugin in self.plugins.items():
+            m = instruments.manifest_of(pid, plugin)
+            if m is None:
+                continue
+            self.insts[pid] = kbd_auto.InstRuntime(
+                plugin, _inst_cfg(cfg, m), manifest=m)
         # 跨线程队列先于踩钉监听器创建：构造期就拉起设备桥（钩子须在 MIDI
         # 口打开前装），桥线程踩踏后立即入队——晚了就是 AttributeError 丢动作
         self.q = queue.Queue()          # 日志/事件
@@ -566,6 +627,8 @@ class App:
             if c.exists():
                 self.q.put("界面异常：检测到损坏的数据文件 %s，已隔离；"
                            "本次按默认值启动，可从同名 .bak 恢复" % c.name)
+        if self._alias_moved:
+            self.q.put("旧配置键已迁移：%s" % "、".join(self._alias_moved))
         # 一次性后台线程（探针/装载/热应用…）的异常统一进日志：此前
         # daemon 线程死亡静默，只有 Tk 回调与排水链有兜底
         threading.excepthook = self._thread_exc
@@ -630,8 +693,6 @@ class App:
         self._lib_query = ""        # 编排页搜索词（_lib_view 过滤）
         self._kb_last = "待机"      # 最近一次音色切换结果（web 键盘页显示）
         self.log_ring = collections.deque(maxlen=500)   # 新前端日志页数据源
-        self.slots = {}                 # 已加载工程：JUNO 映射（音符 72-81）
-        self.ax_slots = {}              # 已加载工程：AX-09 映射（音符 84-89）
         self.cur_point_id = None        # 已装载条目的定位点 id（裸条目=None）
         self._persist_lock = threading.Lock()   # 主/切歌/启动三线程共用写播放列表
         self._obs_apply_lock = threading.Lock()  # 设置保存的 OBS 热应用串行化
@@ -642,14 +703,9 @@ class App:
         self.mtc = None                 # 时码解码器（启动线程构造，_watch 读计数）
         self._startup_done = False       # 门控 _apply_ports：启动期禁热切换
         self._pending_ports = False      # 启动期内保存过端口（完成后补热切换）
-        self.switcher = self.ax_switcher = self.kb_port = None
-        self.juno_shift = 0             # JUNO 全局移调累计值（半音，±24）=上次发出的绝对值
-        self.ax_shift = 0               # AX-09 全局移调累计值（半音，±12）
-        self._juno_shift_at = 0.0       # JUNO 上次发出时刻（monotonic）：同值重发限流
-        self._ax_shift_at = 0.0         # AX 显式同值重发（CC17=64 自愈）同款限流
-        # 上次确认「发送成功」的值：发送失败回滚到此（失败不累计）；也是
-        # 继续步进的基准（琴上没收到就不该一路加到最大值）
-        self._shift_ack = {"juno": 0, "ax": 0}
+        self.kb_port = None
+        # 各琴的收发器/槽位/移调记账都在 self.insts[id]（InstRuntime），
+        # 端口/状态/保存循环遍历注册表，不再有 per-乐器属性
         self.points = {}                # lib_key → 定位点数据（_load_songs 装载）
         self._goto_ack = None           # (发送前位置, 时戳, 标签)：GOTO 无回执告警
         self.mmc_out = None             # MMC 输出口句柄（定位点 GOTO）
@@ -707,8 +763,8 @@ class App:
         self._stall_wd.stop()       # 退出期心跳冻结不算停摆（假条目噪声）
         self._stack_sent.stop()     # 同理断掉栈哨兵计时窗
         self._stall_probe.stop()
-        for sw in (getattr(self, "switcher", None),
-                   getattr(self, "ax_switcher", None)):
+        for rt in self.insts.values():
+            sw = rt.switcher
             if sw is not None and hasattr(sw, "stop"):
                 sw.stop()           # 常驻输出口随线程归还（不 stop=句柄悬到进程退）
         for closer in ((lambda: self.port.close()),
@@ -748,6 +804,8 @@ class App:
         # 在 DAW 退出弹窗按了「取消」，不能把伺候它的 loopMIDI 抽走）；
         # 退净=关。必须放在「退出时关闭被控软件」行为之后——先关 DAW 再
         # 判定，否则 DAW 恒在运行，判定恒「留」无效。
+        # 2026-12-02 取证：终止 loopMIDI 会让本机蓝牙 A2DP 端点拔出约 24s；
+        # 用户拍板保留本判定、接受该瞬断代价（勿擅自改为「退出不杀」）。
         if not find_processes_by_prefix(self.facts["proc_prefix"]):
             close_loopmidi()
 
@@ -972,12 +1030,9 @@ class App:
             # GOTO SysEx、S1=MTC 全帧（真机校准 2026-11-16 停止态跟随定位）；
             # mtc.Decoder 不解析 MMC/MTC 全帧回环，进本程序无害
             self._open_mmc_out()
-            # 键盘自动化：发送线程（JUNO + AX-09）+ 联动端口
+            # 键盘自动化：各琴发送线程 + 联动端口（遍历乐器注册表）
             try:
-                self.switcher = kbd_auto.ToneSwitcher(
-                    self.jcfg, self.q.put, on_result=self._on_kb_result)
-                self.ax_switcher = kbd_auto.ToneSwitcher(
-                    self.axcfg, self.q.put, on_result=self._on_kb_result)
+                self._build_switchers()
                 try:
                     if self.kb_hint:
                         self.kb_port = kbd_auto.RawMidiIn(self.kb_hint,
@@ -1205,12 +1260,12 @@ class App:
                         self.durations[k] = d
                     if self.watch is not None:  # watch 缺席降级态同 _switch
                         self.watch.set_duration(d, left)
-                    self.slots = kbd_auto.load_slots(
-                        e["path"], point_id=e["point"]["id"]
-                        if e["point"] else None)
-                    self.ax_slots = kbd_auto.load_slots(
-                        e["path"], "ax", point_id=e["point"]["id"]
-                        if e["point"] else None)
+                    for pid, s in self._load_inst_slots(
+                            e["path"],
+                            e["point"]["id"] if e["point"] else None).items():
+                        rt = self.insts.get(pid)
+                        if rt is not None:   # 热重载移除的乐器：丢弃该段
+                            rt.slots = s
                     self.cur_song_path = e["path"]
                     self.cur_point_id = e["point"]["id"] if e["point"] else None
                     # 重启恢复=当前条目已确认：补预载，否则首歌启动音符发出
@@ -1303,208 +1358,218 @@ class App:
                     pass
             time.sleep(mb.POLL_SEC)
 
+    def _inst(self, key):
+        """乐器运行时（未知 id → None）。"""
+        return self.insts.get(str(key))
+
+    def _load_inst_slots(self, path, point_id=None):
+        """读一台工程里全部乐器的槽位段 → {id: {note: slot}}（插件各按
+        自己的 slotKey/旧锚点读）。"""
+        out = {}
+        for pid, rt in self.insts.items():
+            m = rt.manifest
+            out[pid] = kbd_auto.load_slots(
+                path, m["slotKey"], point_id=point_id,
+                legacy=m.get("legacyNotes") or frozenset())
+        return out
+
+    def _clear_inst_slots(self):
+        for rt in self.insts.values():
+            rt.slots = {}
+
+    def _bump_switchers(self):
+        """换歌/换点收尾：各琴作废旧代际在途槽位 + 清 bank/模式记账。"""
+        for rt in self.insts.values():
+            if rt.switcher is not None:
+                rt.switcher.bump()
+
     def _shift_plan(self, key, total=0, delta=0):
         """锁内只做「读现值→算目标→判可达→写值」并返回动作；发送与回调
         都在锁外（收发器可能同步回调 on_done，持锁调用=非重入锁死锁）。
-        None=无事可做（同值限流/无变化）；("blocked", 错误文案)=发不出去；
-        ("send", 要发的值, 是否同值重发)=照发。
+        None=无事可做（同值限流/无变化/该乐器无移调）；("blocked", 错误
+        文案)=发不出去；("send", 要发的值, 是否同值重发)=照发。
         explicit=调用方明确要这个绝对值（网页归零钮 delta=0、CC 直设）：
         目标为原调 0 时不再被「双零/同值」提前返回吃掉——否则琴上手动改过
         移调（或断电复位失败）后，段首 CC16=64 永远发不出去，琴停在旧
         移调而界面显示原调（静默错音）"""
-        attr = "juno_shift" if key == "juno" else "ax_shift"
-        limit = (kbd_auto.SHIFT_LIMIT if key == "juno"
-                 else kbd_auto.AX_SHIFT_LIMIT)
+        rt = self.insts.get(key)
+        if rt is None:
+            return None
+        sh = rt.manifest.get("shift") or {}
+        if sh.get("cc") is None:    # CC0 是合法控制器，不能按 falsy 判未声明
+            return None
+        limit = sh.get("limit") or 0
         with _SHIFT_LOCK:
-            cur = getattr(self, attr)
+            cur = rt.shift
             goal = max(-limit, min(limit, cur + delta if delta else total))
             explicit = not delta
-            if key == "juno":
-                now = time.monotonic()
-                same = goal == cur
-                # 同值重发限流：窗外照发（琴被面板改过后的自愈通道）
-                if same and now - self._juno_shift_at < SHIFT_RESEND_SEC:
-                    return None
-                self._juno_shift_at = now
-            else:
-                same = goal == cur
-                if same and not explicit:
-                    return None      # AX 同值跳过（序列长，会堵音色队列）
-                # 显式同值重发（CC17=64 自愈）也限流：弯音序列 6 条约
-                # 0.25s，拖光标会连发几十条堵住音色队列
-                if same and time.monotonic() - self._ax_shift_at \
-                        < SHIFT_RESEND_SEC:
-                    return None
-                self._ax_shift_at = time.monotonic()
+            same = goal == cur
+            now = time.monotonic()
+            if same and now - rt.shift_at < SHIFT_RESEND_SEC:
+                return None      # 同值重发限流（窗外照发=面板改过后的自愈通道）
+            if same and not explicit and sh.get("same") == "skip":
+                return None      # AX 类弯音序列长：同值补发会堵音色队列
+            rt.shift_at = now
             if not (goal or cur) and not explicit:
                 return None              # 双零：没东西可发
             # 可达性在锁内判（读配置/枚举口，不阻塞；不发包不回调）
             if not self._shift_reachable(key):
                 if goal == 0:
                     err = ui_text.SHIFT_RESET_UNREACHED
-                    setattr(self, attr, 0)   # 归零照清账：琴接上按时间线重来
-                    self._shift_ack[key] = 0
+                    rt.shift = 0     # 归零照清账：琴接上按时间线重来
+                    rt.shift_ack = 0
                     # 值确实改了：不是「失败」，按成功口吻报（避免自相矛盾）
                     return ("done", err)
                 err = ui_text.SHIFT_NO_OUTPUT
                 # 失败不累计：值不动
                 return ("blocked", err, goal)
-            setattr(self, attr, goal)
+            rt.shift = goal
             return ("send", goal, same)
 
     def _shift_reachable(self, key):
         """该琴的输出通路是否可用：收发器在且未停止、配置的输出口当前在线。"""
-        sw = getattr(self, "switcher" if key == "juno" else "ax_switcher",
-                     None)
+        rt = self.insts.get(key)
+        if rt is None:
+            return False
+        sw = rt.switcher
         if sw is None or getattr(sw, "_stopping", False):
             return False
-        return kbd_auto.out_present(self.jcfg if key == "juno" else self.axcfg)
+        return kbd_auto.out_present(rt.cfg)
 
     def _shift_report_blocked(self, key, err, goal):
         """发不出去时的用户可见反馈（不能只写运行日志：预检拦下后界面全
         静默=用户以为点了没反应）。desc 用「想做的动作」而不是现值——
         拦截时值尚未写入，拿现值会报成上一动作（+2 被拦却显示归零失败）。
         「最近切换」卡与发送失败同一通道；网页点击由 _shift_step 另弹提示。"""
-        name = "JUNO" if key == "juno" else "AX-09"
-        self._on_kb_result(_shift_why(name, goal), err)
+        rt = self.insts.get(key)
+        self._on_kb_result(_shift_why(rt.short if rt else key, goal), err)
 
     def _shift_report_done(self, key, note):
         """值改成了、只是琴没收到（端口不在的归零）：按「已发送」口吻报，
         附一句说明；归零不是失败，不能拼成「归零失败」。"""
-        name = "JUNO" if key == "juno" else "AX-09"
-        self._kb_last = "已发送：%s 移调归零（%s）" % (name, note)
+        rt = self.insts.get(key)
+        self._kb_last = "已发送：%s 移调归零（%s）" % (
+            rt.short if rt else key, note)
 
-    def _juno_shift_set(self, total=0, delta=0):
-        """JUNO 移调落到绝对值 total（delta 非零=在现值上加减），越界钳 ±24。
-        成功才记账：输出口不在=这次必然发不出去，值不动、界面显示不变（失
-        败不累计）；发送途中拔口的竞态由失败回调回滚到上次确认成功的值。
-        返回 ("blocked", 文案) 供网页点击弹提示；触发轨路径不关心返回值。"""
-        plan = self._shift_plan("juno", total, delta)
+    def _shift_set(self, key, total=0, delta=0):
+        """移调落到绝对值 total（delta 非零=在现值上加减），越界按插件
+        声明钳位。成功才记账：输出口不在=这次必然发不出去，值不动、界面
+        显示不变（失败不累计）；发送途中拔口的竞态由失败回调回滚到上次
+        确认成功的值。返回 ("blocked", 文案) 供网页点击弹提示；触发轨
+        路径不关心返回值。消息序列由插件 shift_msgs 构造（JUNO=SysEx 调音、
+        AX=弯音钉位）。"""
+        rt = self.insts.get(key)
+        if rt is None:
+            return None
+        plan = self._shift_plan(key, total, delta)
         if not plan:
             return None
         if plan[0] == "blocked":
-            self._shift_report_blocked("juno", plan[1], plan[2])
+            self._shift_report_blocked(key, plan[1], plan[2])
             return plan
         if plan[0] == "done":                  # 归零成功清账、只是没发出去
-            self._shift_report_done("juno", plan[1])
+            self._shift_report_done(key, plan[1])
             return None
         _, goal, same = plan
-        self.switcher.submit_shift(
-            goal, why=_shift_why("JUNO", goal), quiet=same,
-            on_done=lambda err: (self._shift_mark_ok("juno", goal)
-                                 if not err else self._shift_undo("juno", goal)))
+        if rt.switcher is None:
+            return None
+        # 静默重发只对 throttle 型（JUNO：SysEx 瞬时完成，拖光标刷屏须压）；
+        # skip 型（AX：弯音链 0.25s，同值显式重发本就稀发）保留成功反馈，
+        # 与旧 _ax_shift_set 不带 quiet 的行为一致
+        quiet = same and (rt.manifest.get("shift") or {}).get("same") \
+            == "throttle"
+        rt.switcher.submit_msgs(
+            rt.plugin.shift_msgs(goal, rt.cfg),
+            why=_shift_why(rt.short, goal), quiet=quiet,
+            on_done=lambda err: (self._shift_mark_ok(key, goal)
+                                 if not err else self._shift_undo(key, goal)))
         return None
-
-    def _ax_shift_set(self, total=0, delta=0):
-        """AX-09 移调（弯音钉位）落到绝对值 total，钳 ±12。同值跳过（弯音
-        序列 6 条约 0.25s，追补发会堵 AX 音色队列）；成功才记账同上。"""
-        plan = self._shift_plan("ax", total, delta)
-        if not plan:
-            return None
-        if plan[0] == "blocked":
-            self._shift_report_blocked("ax", plan[1], plan[2])
-            return plan
-        if plan[0] == "done":                  # 归零成功清账、只是没发出去
-            self._shift_report_done("ax", plan[1])
-            return None
-        _, goal, _same = plan
-        self.ax_switcher.submit_msgs(
-            kbd_auto.ax_shift_msgs(goal, self.axcfg["ch"]),
-            why=_shift_why("AX-09", goal),
-            on_done=lambda err: (self._shift_mark_ok("ax", goal)
-                                 if not err else self._shift_undo("ax", goal)))
 
     def _shift_undo(self, key, sent):
         """发送失败回滚（发送线程调用）：只有「上次确认成功的值」仍是
         sent 才回滚——其后用户又改过（并发点击/触发轨补发）时新值才是
         用户想要的，不能倒回旧值。回滚不重发（发不出去才走到这里）。"""
+        rt = self.insts.get(key)
+        if rt is None:
+            return
         with _SHIFT_LOCK:
-            attr = "juno_shift" if key == "juno" else "ax_shift"
-            if getattr(self, attr) != sent:
+            if rt.shift != sent:
                 return
-            setattr(self, attr, self._shift_ack[key])
+            rt.shift = rt.shift_ack
 
     def _shift_mark_ok(self, key, total):
         """发送成功：记为「上次确认成功」（失败回滚的落点）。"""
+        rt = self.insts.get(key)
+        if rt is None:
+            return
         with _SHIFT_LOCK:
-            if getattr(self, "juno_shift" if key == "juno"
-                       else "ax_shift") == total:
-                self._shift_ack[key] = total
+            if rt.shift == total:
+                rt.shift_ack = total
 
     def _shift_reset(self):
-        """两琴移调归零：跨工程切换收尾（旧歌的移调不得带进新歌）与全停。
-        已是 0 不发包——琴没接时不必每次切歌刷一条失败日志；AX 归零序列
-        还会把弯音灵敏度改成 12，不是空操作。"""
-        if self.juno_shift:
-            self._juno_shift_set(0)
-        if self.ax_shift:
-            self._ax_shift_set(0)
+        """全部乐器移调归零：跨工程切换收尾（旧歌的移调不得带进新歌）与
+        全停。已是 0 不发包——琴没接时不必每次切歌刷一条失败日志；部分
+        乐器的归零序列还会顺带重设协议参数（如 AX 弯音灵敏度），不是空操作。"""
+        for pid, rt in self.insts.items():
+            if rt.shift:
+                self._shift_set(pid, 0)
 
     def _shift_step(self, inst, delta):
-        """键盘页移调卡点击（主线程）：delta=±1 半音/±12 八度步进，0=归零
-        （JUNO 已是 0 也重发一次：琴上被手动改过时的兜底）。返回 None=已
-        发出，str=错误文案（网页弹提示；发不出去不能静默）。"""
-        if inst == "juno":
-            plan = self._juno_shift_set(delta=delta)
-        else:
-            plan = self._ax_shift_set(delta=delta)
+        """乐器页移调卡点击（主线程）：delta=±1 半音/±12 八度步进，0=归零
+        （已是 0 也重发一次：琴上被手动改过时的兜底）。返回 None=已发出，
+        str=错误文案（网页弹提示；发不出去不能静默）。"""
+        if inst not in self.insts:
+            return "未知乐器：%s" % inst
+        plan = self._shift_set(inst, delta=delta)
         return plan[1] if plan and plan[0] == "blocked" else None
 
     def _on_kb_msg(self, status, d1, d2):
-        """Keyboard Automation 端口消息：CC16/CC17→两琴绝对移调（触发轨
-        直设，Cubase 定位/起播自动补发）、48-51→JUNO 增量移调、53-56→AX-09
-        增量移调（弯音钉位）、72-81→JUNO、84-89→AX-09 查映射切音色。
-        跑在 winmm 回调线程（_MIM_MOREDATA 同路）：只做记账级操作、不得抛。"""
+        """Keyboard Automation 端口消息（winmm 回调线程，只做记账级操作、
+        不得抛）：CC→插件声明的移调控制器（绝对直设）/预载控制器；音符→
+        插件声明的移调键（增量）/槽位键（查该琴映射切音色）。路由表由
+        instruments.build_routes 从各插件 MANIFEST 生成（撞号先到先得）。"""
         st = status & 0xF0
         if st == 0x90 and d2 == 0:
             st = 0x80                   # Note On vel=0 等价 Note Off
+        routes = self._inst_routes
         if st == 0xB0:
-            hit = kbd_auto.cc_shift(d1, d2)
-            if hit:                     # 不过「切歌中」门：新工程起播的补发不能丢
-                (self._juno_shift_set if hit[0] == "juno"
-                 else self._ax_shift_set)(hit[1])
+            key = routes["cc_shift"].get(d1)
+            if key is not None:         # 不过「切歌中」门：新工程起播的补发不能丢
+                self._shift_set(key, d2 - kbd_auto.SHIFT_CC_ZERO)
                 return
-            if d1 == kbd_auto.JUNO_PRELOAD_CC:
-                self._kb_preload("juno", d2)
-            elif d1 == kbd_auto.AX_PRELOAD_CC:
-                self._kb_preload("ax", d2)
+            key = routes["preload"].get(d1)
+            if key is not None:
+                self._kb_preload(key, d2)
             return
         if st not in (0x90, 0x80):
             return
         down = st == 0x90
-        if d1 in kbd_auto.SHIFT_NOTES:
+        hit = routes["shift_note"].get(d1)
+        if hit is not None:
             if not down:
                 return
             if self.ctrl is not None and self.ctrl.busy:
                 self.q.put("切歌中，忽略移调音符 %s" % kbd_auto.note_name(d1))
                 return
-            self._juno_shift_set(delta=kbd_auto.SHIFT_NOTES[d1])
-            return
-        if d1 in kbd_auto.AX_SHIFT_NOTES:
-            if not down:
-                return
-            if self.ctrl is not None and self.ctrl.busy:
-                self.q.put("切歌中，忽略移调音符 %s" % kbd_auto.note_name(d1))
-                return
-            self._ax_shift_set(delta=kbd_auto.AX_SHIFT_NOTES[d1])
+            self._shift_set(hit[0], delta=hit[1])
             return
         if not down:
             return
-        if d1 in kbd_auto.SLOT_NOTES:
-            slots, switcher = self.slots, self.switcher
-        elif d1 in kbd_auto.AX_NOTES:
-            slots, switcher = self.ax_slots, self.ax_switcher
-        else:
+        key = routes["slot_note"].get(d1)
+        if key is None:
             return
         if self.ctrl is not None and self.ctrl.busy:
             self.q.put("切歌中，忽略音色音符 %s" % kbd_auto.note_name(d1))
             return
+        rt = self.insts.get(key)
+        if rt is None:
+            return       # 插件刚被热重载移除：静默丢弃本次触发
         # 取槽+提交须与 _reload_entry_slots 的换装+代际 bump 同锁原子序：
         # 否则读旧槽→bump→提交的交错会把旧歌槽位按新代际放行（迟到错歌）
         with self._load_lock:
-            slot = slots.get(d1)
-            if slot:
-                switcher.submit(slot, why=kbd_auto.note_name(d1))
+            slot = rt.slots.get(d1)
+            if slot and rt.switcher is not None:
+                rt.switcher.submit(slot, why=kbd_auto.note_name(d1))
         if not slot:
             if d1 not in self._kb_warned:   # 循环播放时同一告警只记一次
                 self._kb_warned.add(d1)
@@ -1512,30 +1577,28 @@ class App:
                            % kbd_auto.note_name(d1))
 
     def _kb_preload(self, inst, val):
-        """CC18/19 bank 预载（winmm 回调线程）：值=槽位音符号，命中映射即
+        """bank 预载控制器（winmm 回调线程）：值=槽位音符号，命中映射即
         提交 ToneSwitcher 预载（触发点只发 PC）。切歌中槽位已清空，静默
         忽略——新工程起播时 Cubase 补发工程里的 CC，自然自愈。值不在
-        槽位音域（如轨复位发的 0/64）同样静默：不刷告警。"""
+        该琴槽位音域（如轨复位发的 0/64）同样静默：不刷告警。"""
         if self.ctrl is not None and self.ctrl.busy:
             return
-        if inst == "juno":
-            if val not in kbd_auto.SLOT_NOTES:
-                return
-            slots, switcher = self.slots, self.switcher
-        else:
-            if val not in kbd_auto.AX_NOTES:
-                return
-            slots, switcher = self.ax_slots, self.ax_switcher
+        rt = self.insts.get(inst)
+        if rt is None:
+            return
+        rng = rt.manifest["slots"]
+        if not (rng["from"] <= val <= rng["to"]):
+            return
         with self._load_lock:
-            slot = slots.get(val)
+            slot = rt.slots.get(val)
             if not slot:
                 if val not in self._pre_warned:   # 循环补发同一告警只记一次
                     self._pre_warned.add(val)
                     self.q.put("预载值 %s 未配置音色映射，已忽略"
                                % kbd_auto.note_name(val))
                 return
-            if switcher is not None:
-                switcher.submit_preload(slot, kbd_auto.note_name(val))
+            if rt.switcher is not None:
+                rt.switcher.submit_preload(slot, kbd_auto.note_name(val))
 
     def _on_kb_result(self, desc, err):
         """ToneSwitcher 线程回调：最近一次音色切换结果（只写属性）。
@@ -1614,8 +1677,7 @@ class App:
                                     #   工程已确保关闭），此处只是早零显示
         self.cur = i
         with self._load_lock:       # 清空+代际递增原子化：堵后台装载的
-            self.slots = {}         # 「校验后写入」TOCTOU 窗（复审 M3）
-            self.ax_slots = {}
+            self._clear_inst_slots()   # 「校验后写入」TOCTOU 窗（复审 M3）
             self.cur_song_path = None
             self.cur_point_id = None
             self._load_gen = getattr(self, "_load_gen", 0) + 1
@@ -1756,24 +1818,24 @@ class App:
     def _finish_switch_common(self, entry, play_after):
         """切换收尾公共段（_switch_done 工作线程）：音色映射装载+焦点/自动播。"""
         pid = entry["point"]["id"] if entry["point"] else None
-        slots = kbd_auto.load_slots(entry["path"], point_id=pid)
-        ax_slots = kbd_auto.load_slots(entry["path"], "ax", point_id=pid)
+        loaded = self._load_inst_slots(entry["path"], pid)
         with self._load_lock:       # 写回与 _switch 清空/后台装载同锁原子化
-            self.slots = slots      # （复审 R3-1：第三写者收编；IO 在锁外）
-            self.ax_slots = ax_slots
+            for ipid, s in loaded.items():   # （复审 R3-1：第三写者收编；IO 在锁外）
+                rt = self.insts.get(ipid)
+                if rt is not None:           # 期间热重载移除：丢弃该段
+                    rt.slots = s
             self.cur_song_path = entry["path"]
             self.cur_point_id = pid
-        for sw in (getattr(self, "switcher", None),
-                   getattr(self, "ax_switcher", None)):
-            if sw:
-                sw.bump()   # 跨歌落位：作废旧歌在途请求+清 bank/模式记账
-                            # （_reload_entry_slots 同款；getattr 兼容测试桩）
+        self._bump_switchers()      # 跨歌落位：作废旧歌在途请求+清 bank/模式记账
+                                    # （_reload_entry_slots 同款）
         # 只走得到这里=工程关过重开（同工程 GOTO 不走此路）：旧歌移调不带进新歌
         # （真正归零已在 _switch_done 开头、慢 IO 与 GOTO 之前完成；
         #  此处不再重复——再发一次会把 Cubase 刚追补的新歌值盖回 0）
-        if self.slots or self.ax_slots:
-            self.q.put(ui_text.MAP_LOADED_LOG
-                       % (entry["song_name"], len(slots), len(ax_slots)))
+        counts = " + ".join(
+            "%s %d" % (rt.short, len(rt.slots))
+            for rt in self.insts.values() if rt.slots)
+        if counts:
+            self.q.put(ui_text.MAP_LOADED_LOG % (entry["song_name"], counts))
         if play_after:
             # 等待加载的循环放后台线程，别堵主线程的状态轮询
             self.calls.put(lambda: threading.Thread(
@@ -2341,7 +2403,10 @@ class App:
                     score_server.parse_url(score_fields["url"])
                 except ValueError as e:
                     return "谱面服务器地址无效：%s" % e
-                if score_fields["note"] in score_server.TURN_NOTES:
+                ss = getattr(self, "score_server", None)
+                reserved = (ss.reserved if ss is not None
+                            else score_server.TURN_NOTES)
+                if score_fields["note"] in reserved:
                     return ("启动音符 %d 与翻谱音符冲突"
                             % score_fields["note"])
         self.web_cfg.update(web_fields)
@@ -2554,9 +2619,9 @@ class App:
                 self.pedal_hint, self.pedal_device_hint, self.pedal.bridge,
                 double_window=self.pedal_double,
                 long_press=self.pedal_long,
-                kb_ports=((self.jcfg["inHint"], kbd_auto.in_dev(self.jcfg)),
-                          (self.axcfg["inHint"],
-                           kbd_auto.in_dev(self.axcfg))))
+                kb_ports=tuple(
+                    (rt.cfg["inHint"], kbd_auto.in_dev(rt.cfg))
+                    for rt in self.insts.values() if rt.cfg.get("inHint")))
         except BaseException as e:
             learner = None
             self._pedal_learn_err_raw = _err(e)   # 真实根因带出（原固定文案抹掉）
@@ -2758,87 +2823,114 @@ class App:
             return None
         return song["path"], None, song["name"]
 
+    def _inst_defs(self):
+        """前端渲染契约（乐器插件声明 → JSON 安全形状）。"""
+        return instruments.public_defs(self.plugins)
+
+    def _desc_slot(self, plugin, slot):
+        """热路径（/kbd 面板、录制轮询）的 describe 护栏：坏插件抛异常
+        不得砖面板（异常经 _run_on_app 变 400，前端静默卡「装载中」）。
+        回落 InstrumentBase 同款默认文案；每件告警一次。"""
+        try:
+            return plugin.describe(slot)
+        except Exception as e:
+            warned = getattr(self, "_desc_warned", None)
+            if warned is None:
+                warned = self._desc_warned = set()
+            key = type(plugin).__name__
+            if key not in warned:
+                warned.add(key)
+                self.q.put("音色描述异常（该乐器将显示默认文案）：%s: %s"
+                           % (type(e).__name__, e))
+            if not slot:
+                return "未设置"
+            pc = slot.get("pc", 0) if isinstance(slot, dict) else 0
+            return "PC #%d" % (pc + 1) if isinstance(pc, int) else "未设置"
+
     def _kbd_get_web(self, song_key=None):
-        """/kbd 数据面：live 态 + 曲目清单（任意曲预配映射）+ 端口候选与
-        命中态 + 槽位人话描述 + 最近一次切换结果。song_key 给定时返回
-        该曲的映射（后台装载，首答 loading）。"""
+        """/kbd 数据面：乐器清单（前端渲染契约）+ live 态（移调/计数）+
+        槽位人话描述 + 最近一次切换结果。无 song_key 时另附端口候选/命中态
+        与曲目清单（乐器页用）；给定 song_key=详情视图（瘦身，端口枚举与
+        曲目清单都不查），返回该曲映射（后台装载，首答 loading）。"""
         loaded = self._kbd_song_key()
-        out = {"junoIn": self.jcfg.get("inHint", ""),
-               "junoOut": self.jcfg.get("outHint", ""),
-               "axIn": self.axcfg.get("inHint", ""),
-               "axOut": self.axcfg.get("outHint", ""),
-               "junoInDev": kbd_auto.in_dev(self.jcfg),
-               "junoOutDev": self.jcfg.get("dev", 0),
-               "axInDev": kbd_auto.in_dev(self.axcfg),
-               "axOutDev": self.axcfg.get("dev", 0),
-               "junoShift": self.juno_shift, "axShift": self.ax_shift,
-               "songKey": loaded,
-               # 曲目选择器同编排页口径：启用定位点的工程展开为点条目
-               #（点的音色映射独立编辑，选裸条目无入口）
-               "songs": [{"key": s["key"], "team": s["team"],
-                          "name": s["name"]} for s in self._lib_view()],
-               "lastResult": self._kb_last,
-               "counts": {"juno": len(self.slots),
-                          "ax": len(self.ax_slots)}}
-        # 端口候选（含同名序号）与四口命中态（✔/❌ 与「第N个」）。
-        # 3 秒快照缓存：键盘页/详情面板 1.5s 轮询不再每拍都在 Tk 线程
-        # 枚举 winmm/BLE 端口（枚举本身快，但别给演出中的主线程加压）
-        now = time.monotonic()
-        snap = getattr(self, "_kbd_ports_snap", None)
-        if snap and now - snap[0] < 3.0:
-            out["ports"], out["portStatus"] = snap[1], snap[2]
-        else:
-            ins = kbd_auto.all_in_devices()
-            outs = kbd_auto.all_out_devices()
+        insts = {}
+        for pid, rt in self.insts.items():
+            insts[pid] = {"in": rt.cfg.get("inHint", ""),
+                          "out": rt.cfg.get("outHint", ""),
+                          "inDev": kbd_auto.in_dev(rt.cfg),
+                          "outDev": rt.cfg.get("dev", 0),
+                          "shift": rt.shift,
+                          "count": len(rt.slots)}
+        out = {"defs": self._inst_defs(),
+               "insts": insts,
+               "pluginErrors": list(self._inst_errors),
+               "songKey": loaded}
+        # 端口候选（含同名序号）与各口命中态（✔/❌ 与「第N个」）+ 曲目
+        # 选择器清单 + 最近切换结果：只有乐器页/总览要。song_key 详情视图
+        # 不查端口——winmm/BLE 枚举在 Tk 线程最坏 1s，旧路让编排页每 1.5s
+        # 的详情轮询每 3s 陪跑一次枚举（用户实测选曲 1~2s 的冷峰来源）。
+        if song_key is None:
+            out["songs"] = [
+                # 曲目选择器同编排页口径：启用定位点的工程展开为点条目
+                #（点的音色映射独立编辑，选裸条目无入口）
+                {"key": s["key"], "team": s["team"], "name": s["name"]}
+                for s in self._lib_view()]
+            out["lastResult"] = self._kb_last
+            # 3 秒快照缓存：乐器页 1.5s 轮询不再每拍都在 Tk 线程枚举
+            # winmm/BLE 端口（枚举本身快，但别给演出中的主线程加压）
+            now = time.monotonic()
+            snap = getattr(self, "_kbd_ports_snap", None)
+            if snap and now - snap[0] < 3.0:
+                out["ports"], out["portStatus"] = snap[1], snap[2]
+            else:
+                ins = kbd_auto.all_in_devices()
+                outs = kbd_auto.all_out_devices()
 
-            def entries(devs):
-                return [{"label": l, "name": n, "dev": k} for l, n, k
-                        in kbd_auto.device_entries([n for _, n in devs])]
+                def entries(devs):
+                    return [{"label": l, "name": n, "dev": k} for l, n, k
+                            in kbd_auto.device_entries([n for _, n in devs])]
 
-            def side(devs, hint, dev):
-                hit = kbd_auto.pick_hit(devs, hint, dev)
-                if hit is None:
-                    return {"hit": False}
-                pos, total = kbd_auto.name_pos(devs, hit[1], hit[0])
-                return {"hit": True, "name": hit[1], "pos": pos, "total": total}
+                def side(devs, hint, dev):
+                    hit = kbd_auto.pick_hit(devs, hint, dev)
+                    if hit is None:
+                        return {"hit": False}
+                    pos, total = kbd_auto.name_pos(devs, hit[1], hit[0])
+                    return {"hit": True, "name": hit[1], "pos": pos,
+                            "total": total}
 
-            out["ports"] = {"in": entries(ins), "out": entries(outs)}
-            out["portStatus"] = {
-                "junoIn": side(ins, self.jcfg.get("inHint", ""),
-                               kbd_auto.in_dev(self.jcfg)),
-                "junoOut": side(outs, self.jcfg.get("outHint", ""),
-                                self.jcfg.get("dev", 0)),
-                "axIn": side(ins, self.axcfg.get("inHint", ""),
-                             kbd_auto.in_dev(self.axcfg)),
-                "axOut": side(outs, self.axcfg.get("outHint", ""),
-                              self.axcfg.get("dev", 0))}
-            self._kbd_ports_snap = (now, out["ports"], out["portStatus"])
+                out["ports"] = {"in": entries(ins), "out": entries(outs)}
+                out["portStatus"] = {
+                    pid: {"in": side(ins, rt.cfg.get("inHint", ""),
+                                     kbd_auto.in_dev(rt.cfg)),
+                          "out": side(outs, rt.cfg.get("outHint", ""),
+                                      rt.cfg.get("dev", 0))}
+                    for pid, rt in self.insts.items()}
+                self._kbd_ports_snap = (now, out["ports"], out["portStatus"])
 
-        def with_desc(slots, fn):
-            return {str(n): dict(v, desc=fn(v))
+        def with_desc(slots, plugin):
+            return {str(n): dict(v, desc=self._desc_slot(plugin, v))
                     for n, v in (slots or {}).items()}
 
-        def edit_song(key, name, loading, slots, ax):
+        def edit_song(key, name, loading, mapping):
             return {"key": key, "name": name, "loading": loading,
-                    "slots": with_desc(slots, kbd_auto.describe_slot),
-                    "axSlots": with_desc(ax, kbd_auto.describe_ax)}
+                    "slots": {pid: with_desc((mapping or {}).get(pid),
+                                             self.insts[pid].plugin)
+                              for pid in self.insts}}
 
         if song_key and song_key != loaded:
             tgt = self._kbd_edit_target(song_key)
             if tgt is None:
-                out["editSong"] = {"key": None, "loading": False,
-                                   "slots": {}, "axSlots": {}}
+                out["editSong"] = {"key": None, "loading": False, "slots": {}}
                 return out
-            path, pid, disp = tgt
+            path, ptid, disp = tgt
             if not getattr(self, "_kbd_song_cache", None):
                 self._kbd_song_cache = {}
             if song_key in self._kbd_song_cache:
-                slots, ax = self._kbd_song_cache[song_key]
-                out["editSong"] = edit_song(song_key, disp,
-                                            False, slots, ax)
+                out["editSong"] = edit_song(song_key, disp, False,
+                                            self._kbd_song_cache[song_key])
             else:               # 后台装载（网络盘 IO 不进 Tk 线程）；代际
                 out["editSong"] = {"key": song_key, "name": disp,
-                                   "loading": True, "slots": {}, "axSlots": {}}
+                                   "loading": True, "slots": {}}
                 inflight = getattr(self, "_kbd_inflight", None)
                 if inflight is None:
                     self._kbd_inflight = inflight = set()
@@ -2853,84 +2945,285 @@ class App:
                 gen = self._kbd_cache_gen[song_key]
 
                 def run():
-                    slots = kbd_auto.load_slots(path, point_id=pid)
-                    ax = kbd_auto.load_slots(path, "ax", point_id=pid)
-                    inflight.discard(song_key)
-                    if self._kbd_cache_gen.get(song_key) != gen:
-                        return    # IO 期间已保存失效：不回写旧数据
-                    self._kbd_song_cache[song_key] = (slots, ax)
+                    try:
+                        mapping = self._load_inst_slots(path, ptid)
+                    finally:
+                        inflight.discard(song_key)   # 抛异常也必须出队：
+                        # 滞留即永久 loading（后续请求见在途不起装载）
+                    try:
+                        if self._kbd_cache_gen.get(song_key) != gen:
+                            return    # IO 期间已保存失效：不回写旧数据
+                        self._kbd_song_cache[song_key] = mapping
+                    except (AttributeError, TypeError):
+                        pass      # 期间插件热重载置空了缓存：丢弃旧结果
                 threading.Thread(target=run, daemon=True).start()
             return out
         tgt = self._kbd_edit_target(loaded) if loaded else None
+        live = {pid: rt.slots for pid, rt in self.insts.items()}
         out["editSong"] = edit_song(loaded, tgt[2] if tgt else None,
-                                    False, self.slots, self.ax_slots)
+                                    False, live)
         return out
 
     def _kbd_record_web(self, inst, stop=False):
         """录制（琴上捕获）：
-        输入口持续跟踪最近一次 BS/PC；stop 关口保留最后捕获值。"""
-        cap_old = getattr(self, "_kbd_cap", None)
-        if cap_old is not None:
-            try:
-                cap_old["port"].close()
-            except OSError:
-                pass
-        if stop:
+        输入口持续跟踪最近一次 BS/PC；stop 关口保留最后捕获值。
+        锁内整段执行（含端口打开）：stop 等在途 start 收口后再关，
+        与旧 Tk 串行语义一致（见 _KBD_REC_LOCK）。"""
+        with _KBD_REC_LOCK:
+            cap_old = getattr(self, "_kbd_cap", None)
             if cap_old is not None:
-                cap_old["closed"] = True
-            else:
+                try:
+                    cap_old["port"].close()
+                except OSError:
+                    pass
+            if stop:
+                if cap_old is not None:
+                    cap_old["closed"] = True
+                else:
+                    self._kbd_cap = None
+                # 录制=用户在真琴面板手切音色：琴上 bank/模式已被外部改动，
+                # 对应收发器记账作废（下一触发发全序列，不赌面板终态）
+                rt = self.insts.get(cap_old.get("inst")) if cap_old else None
+                sw = rt.switcher if rt is not None else None
+                if sw is not None and hasattr(sw, "reset"):
+                    sw.reset()
+                return None
+            rt = self.insts.get(inst)
+            if rt is None:
                 self._kbd_cap = None
-            # 录制=用户在真琴面板手切音色：琴上 bank/模式已被外部改动，
-            # 对应收发器记账作废（下一触发发全序列，不赌面板终态）
-            sw = getattr(self, "ax_switcher" if cap_old
-                         and cap_old.get("inst") == "ax" else "switcher", None)
-            if sw is not None and hasattr(sw, "reset"):
-                sw.reset()
+                return "未知乐器：%s" % inst
+            cfg = rt.cfg
+            cap = kbd_auto.SlotCapture()
+            try:
+                port = kbd_auto.RawMidiIn(cfg["inHint"], cap.feed,
+                                          dev=kbd_auto.in_dev(cfg))
+            except kbd_auto.PortNotFound as e:
+                self._kbd_cap = None
+                return str(e)
+            self._kbd_cap = {"inst": inst, "cap": cap, "port": port,
+                             "closed": False}
             return None
-        cfg = self.axcfg if inst == "ax" else self.jcfg
-        cap = kbd_auto.SlotCapture()
-        try:
-            port = kbd_auto.RawMidiIn(cfg["inHint"], cap.feed,
-                                      dev=kbd_auto.in_dev(cfg))
-        except kbd_auto.PortNotFound as e:
-            self._kbd_cap = None
-            return str(e)
-        self._kbd_cap = {"inst": inst, "cap": cap, "port": port,
-                         "closed": False}
-        return None
 
     def _kbd_record_poll_web(self):
         cap = getattr(self, "_kbd_cap", None)
         if cap is None:
             return {"active": False}
         slot = cap["cap"].slot
-        if slot is not None:      # 附人话描述：录制弹层直读琴显编号
-            slot = dict(slot, desc=(kbd_auto.describe_ax(slot)
-                                    if cap["inst"] == "ax"
-                                    else kbd_auto.describe_slot(slot)))
+        rt = self.insts.get(cap["inst"])
+        if slot is not None and rt is not None:   # 附人话描述：弹层直读琴显编号
+            slot = dict(slot, desc=self._desc_slot(rt.plugin, slot))
         return {"active": not cap["closed"], "inst": cap["inst"],
                 "slot": slot}
 
     def _kbd_apply_web(self, p):
-        if p.get("junoIn") is not None:
-            self.jcfg["inHint"] = str(p["junoIn"])
-        if p.get("junoOut") is not None:
-            self.jcfg["outHint"] = str(p["junoOut"])
-        if p.get("axIn") is not None:
-            self.axcfg["inHint"] = str(p["axIn"])
-        if p.get("axOut") is not None:
-            self.axcfg["outHint"] = str(p["axOut"])
-        # 同名端口序号（两只同型号盒消歧）：out 行落 dev、in 行落 inDev
-        for cfg, ipfx, opfx in ((self.jcfg, "junoInDev", "junoOutDev"),
-                                (self.axcfg, "axInDev", "axOutDev")):
-            if p.get(ipfx) is not None:
-                cfg["inDev"] = kbd_auto.norm_dev(p[ipfx])
-            if p.get(opfx) is not None:
-                cfg["dev"] = kbd_auto.norm_dev(p[opfx])
-        self._persist_config(juno=self.jcfg, ax=self.axcfg)
-        kb_changed = True
-        self._apply_ports_kbd(kb_changed)
+        """乐器端口保存：payload {insts: {id: {in, inDev, out, outDev}}}。
+        兼容旧扁平键（junoIn/junoOut/…，热同步 webapp 的过渡窗）。
+        落盘一律写插件声明的 configKey（旧版误写 ax 键的 bug 一并根治）。"""
+        body = p.get("insts")
+        body = body if isinstance(body, dict) else {}
+        unknown = [str(pid) for pid in body if pid not in self.insts]
+        if unknown:     # 热删后的陈旧客户端：报错胜过静默丢弃并回 200
+            return "未知乐器：%s" % "、".join(unknown)
+        for pid, rt in self.insts.items():
+            f = body.get(pid)
+            if not isinstance(f, dict):
+                f = {"in": p.get(pid + "In"), "out": p.get(pid + "Out"),
+                     "inDev": p.get(pid + "InDev"),
+                     "outDev": p.get(pid + "OutDev")}
+            if f.get("in") is not None:
+                rt.cfg["inHint"] = str(f["in"])
+            if f.get("out") is not None:
+                rt.cfg["outHint"] = str(f["out"])
+            # 同名端口序号（两只同型号盒消歧）：out 行落 dev、in 行落 inDev
+            if f.get("inDev") is not None:
+                rt.cfg["inDev"] = kbd_auto.norm_dev(f["inDev"])
+            if f.get("outDev") is not None:
+                rt.cfg["dev"] = kbd_auto.norm_dev(f["outDev"])
+        self._persist_config(**{rt.manifest["configKey"]: rt.cfg
+                                for rt in self.insts.values()})
+        self._apply_ports_kbd(True)
         return None
+
+    def _pickplugin_web(self):
+        """/pickdir kind=py：插件导入的文件选择（仅 .py）。"""
+        try:
+            path = filedialog.askopenfilename(
+                parent=None, title="选择乐器插件文件",
+                filetypes=[("乐器插件 (.py)", "*.py")])
+        except Exception as e:
+            return {"error": _err(e)}
+        return {"path": os.path.normpath(path) if path else ""}
+
+    def _reload_instruments(self):
+        """重扫插件目录并热重建注册表（设置页导入/删除后，主线程）：
+        同名乐器保留配置/已装载槽位/移调记账；移除的乐器停收发器；新乐器
+        按 config 段建默认状态。新收发器全部建好后才换引用（触发不落空窗），
+        旧线程等收尾再放行（在途 SysEx/BLE 最长数秒），避免新旧并发写同一
+        输出口。换引用在 _load_lock 内并抬装载代际：在途装载不会落到旧琴。"""
+        plugins, errors = instruments.load_plugins()
+        # 先按 MANIFEST 序建路由（撞号优先级），再按导入顺序重排展示/运行时
+        routes, route_errs = instruments.build_routes(plugins)
+        plugins, self._inst_order = instruments.order_by_import(
+            plugins, getattr(self, "_inst_order", []))
+        cfg = _load_config()
+        # 热导入插件声明的遗留别名键立即并入主键（否则值要等下次重启）；
+        # 幂等，与启动期同一迁移函数
+        _migrate_config_aliases(cfg, plugins)
+        old = self.insts
+        insts = {}
+        for pid, plugin in plugins.items():
+            m = instruments.manifest_of(pid, plugin)
+            if m is None:
+                continue
+            prev = old.get(pid)
+            if prev is not None:
+                icfg = prev.cfg
+                for k, v in m["defaults"].items():
+                    icfg.setdefault(k, v)   # 插件升级新增的默认键补缺
+                icfg["dev"] = kbd_auto.norm_dev(icfg.get("dev"))
+            else:
+                icfg = _inst_cfg(cfg, m)
+            rt = kbd_auto.InstRuntime(plugin, icfg, manifest=m)
+            if prev is not None:
+                rt.slots = prev.slots
+                rt.shift = prev.shift
+                rt.shift_ack = prev.shift_ack
+                rt.shift_at = prev.shift_at
+            else:
+                # 热导入的新件必须接上当前曲已有映射：否则 live 槽位为空，
+                # 前端以空快照录一个槽会整段覆盖盘上旧映射（数据破坏）。
+                cur = getattr(self, "cur_song_path", None)
+                if cur:
+                    rt.slots = kbd_auto.load_slots(
+                        cur, m["slotKey"],
+                        point_id=getattr(self, "cur_point_id", None),
+                        legacy=m.get("legacyNotes") or frozenset())
+            try:    # 先建好再换引用：换完即时可发，无「收发器未就绪」空窗
+                rt.switcher = kbd_auto.ToneSwitcher(
+                    rt.plugin, rt.cfg, self.q.put,
+                    on_result=self._on_kb_result)
+            except Exception as e:
+                self.q.put("%s 音色收发器未启动：%s" % (rt.name, _err(e)))
+            insts[pid] = rt
+        for rt in old.values():     # 旧线程先停并等收尾，再放新线程上场
+            if rt.switcher is not None:
+                try:
+                    rt.switcher.stop(wait=True)
+                except Exception:
+                    pass
+        with self._load_lock:
+            self.insts = insts
+            self.plugins = plugins
+            self._inst_routes = routes
+            self._load_gen = getattr(self, "_load_gen", 0) + 1
+            self._kbd_cache_gen = {}
+        self._inst_errors = list(errors) + list(route_errs)
+        persist = getattr(self, "_persist_config", None)
+        if persist is not None:     # 导入序列跨重启保持（测试桩可缺）
+            persist(instrumentOrder=list(self._inst_order))
+        self._kbd_ports_snap = None
+        self._kbd_song_cache = None
+        self._kb_warned, self._pre_warned = set(), set()
+        self._desc_warned = set()
+        self.q.put("乐器插件已重新装载：%d 件%s"
+                   % (len(insts),
+                      "，%d 条错误见乐器页" % len(self._inst_errors)
+                      if self._inst_errors else ""))
+        return None
+
+    def _plugin_import_web(self, src):
+        """导入插件文件到插件目录并热重载（主线程）。同名不覆盖；坏插件
+        回滚（删文件+再重载）并返回装载错误，不留无删除入口的死文件。"""
+        if not isinstance(src, str) or not src.strip():
+            return "未选择插件文件"
+        p = pathlib.Path(src)
+        if not p.is_file() or p.suffix.lower() != ".py":
+            return "请选择 .py 插件文件"
+        if p.name.startswith("_"):
+            return "插件文件名不能以 _ 开头"
+        d = instruments.user_dir()
+        dst = d / p.name
+        # 导入前快照：导入绝不允许顶替/挤走已装载插件（同 id 文件名排序
+        # 可能让新文件抢到装载位、把原文件记成「重复」；configKey/slotKey
+        # 撞键同理）。只看新文件名的装载错误会漏掉这两种胜者情形。
+        before = {pid: instruments.file_of(pid)
+                  for pid in getattr(self, "plugins", {})}
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            # 符号链接（含悬空）一律拒绝：exists/copyfile 都跟随链接，会
+            # 写出到插件目录外，而删除端点按目录边界拒绝（无清理入口）
+            if dst.is_symlink():
+                return "同名位置已有链接，拒绝导入"
+            if dst.exists():
+                return "同名插件已存在：请先删除再导入"
+            shutil.copyfile(p, dst)
+            if dst.resolve().parent != d.resolve():
+                dst.unlink()
+                return "插件目录异常：目标不在插件目录内"
+        except OSError as e:
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            return "导入插件失败：%s" % e
+        self._reload_instruments()
+        after = {pid: instruments.file_of(pid) for pid in self.plugins}
+        loaded = any(v and pathlib.Path(v).resolve() == dst.resolve()
+                     for v in after.values())
+        moved = [pid for pid, v in before.items()
+                 if pid in after and after[pid] != v]
+        lost = set(before) - set(after)
+        bad = [e for e in self._inst_errors
+               if e.startswith(dst.name + "：")]   # 文件名精确对齐：子串
+        # 匹配会把 my_demo.py 的报错算进 demo.py（张冠李戴）
+        if not loaded or moved or lost:
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            self._reload_instruments()
+            if bad:
+                return "插件未装载：%s" % bad[0]
+            return "插件未装载：id/configKey/slotKey 与已装载插件冲突"
+        return None
+
+    def _plugin_delete_web(self, pid):
+        """删除插件文件并热重载；仅允许插件目录内文件（目录外拒绝）。"""
+        rt = self.insts.get(str(pid))
+        if rt is None:
+            return "未知乐器：%s" % pid
+        src = instruments.file_of(pid)
+        if not src:
+            return "插件文件未找到：%s" % pid
+        p = pathlib.Path(src)
+        try:
+            if p.resolve().parent != instruments.user_dir().resolve():
+                return "插件不在插件目录，拒绝删除"
+            p.unlink()
+        except OSError as e:
+            return "删除插件失败：%s" % e
+        self._reload_instruments()
+        if str(pid) in self.insts:   # 同名 id 的另一文件顶上：不能说「已删除」
+            return "已删除当前文件，但同名 id 的其它插件文件仍占用该乐器"
+        return None
+
+    def _build_switchers(self, wait=False):
+        """按乐器注册表建/重建各琴发送线程（启动与端口热切换共用）。
+        wait=True 等旧线程收尾再建新（热切换/热重载不并发写同一输出口）。"""
+        for rt in self.insts.values():
+            if rt.switcher is not None:
+                try:
+                    rt.switcher.stop(wait=wait)
+                except Exception:
+                    pass
+                rt.switcher = None
+        for pid, rt in self.insts.items():
+            try:
+                rt.switcher = kbd_auto.ToneSwitcher(
+                    rt.plugin, rt.cfg, self.q.put,
+                    on_result=self._on_kb_result)
+            except Exception as e:
+                self.q.put("%s 音色收发器未启动：%s" % (rt.name, _err(e)))
 
     def _apply_ports_kbd(self, kb_changed):
         """键盘自动化口/收发器热重建（_apply_ports 的键盘段抽离复用）。"""
@@ -2941,19 +3234,7 @@ class App:
                 pass
         if kb_changed:
             self.kb_port = None
-            for old_sw in (getattr(self, "switcher", None),
-                           getattr(self, "ax_switcher", None)):
-                if old_sw:
-                    old_sw.stop()   # 唤醒退出旧发送线程（否则携 cfg 活引用
-                                    # 驻留，重建窗口可与新线程并发发送）
-            try:
-                self.switcher = kbd_auto.ToneSwitcher(self.jcfg, self.q.put,
-                                                      on_result=self.
-                                                      _on_kb_result)
-                self.ax_switcher = kbd_auto.ToneSwitcher(
-                    self.axcfg, self.q.put, on_result=self._on_kb_result)
-            except Exception as e:
-                self.q.put("音色收发器重建失败：%s" % _err(e))
+            self._build_switchers(wait=True)
         if not self.kb_hint:
             if kb_changed:
                 self.q.put("键盘自动化监听已停用")
@@ -2971,24 +3252,28 @@ class App:
         """试听：向琴发送一个槽位音色。song_key 给定且非当前装载曲时，
         从该曲旁挂文件现读映射（详情面板可试任意预配曲），其余走 live。"""
         note = int(note)
+        rt = self.insts.get(inst)
+        if rt is None:
+            return "未知乐器：%s" % inst
+        m = rt.manifest
         if song_key and song_key != self._kbd_song_key():
             tgt = self._kbd_edit_target(song_key)
             if tgt is None:
                 return "曲目不在素材库"
-            path, pid, _ = tgt
+            path, ptid, _ = tgt
             slots = kbd_auto.load_slots(
-                path, "ax" if inst == "ax" else "slots", point_id=pid)
+                path, m["slotKey"], point_id=ptid,
+                legacy=m.get("legacyNotes") or frozenset())
             slot = slots.get(note)
         else:
-            slots = self.ax_slots if inst == "ax" else self.slots
-            slot = slots.get(note)
+            slot = rt.slots.get(note)
         if slot is None:
             return "音符 %d 未配置音色映射" % note
-        sw = self.ax_switcher if inst == "ax" else self.switcher
+        sw = rt.switcher
         if sw is None:
             return "收发器未就绪"
         # 端口同步预检：输出口不在场时提交也是石沉大海，直接给明确报错
-        cfg = self.axcfg if inst == "ax" else self.jcfg
+        cfg = rt.cfg
         devs = kbd_auto.all_out_devices()
         hit = kbd_auto.pick_hit(devs, cfg.get("outHint", ""),
                                  cfg.get("dev", 0))
@@ -2998,8 +3283,7 @@ class App:
                 "、".join(n for _, n in devs) or "无")
         with self._load_lock:   # 取槽+提交与换装+bump 同锁原子序（防旧槽
             if not song_key or song_key == self._kbd_song_key():
-                slot = (self.ax_slots if inst == "ax" else self.slots).get(
-                    note)       # 按新代际放行）；异歌分支用读盘新槽
+                slot = rt.slots.get(note)   # 按新代际放行）；异歌分支用读盘新槽
             if slot is not None:
                 sw.submit(slot, why="web 测试")
         return None
@@ -3008,16 +3292,19 @@ class App:
         """槽位保存（镜像 kbd 窗 _persist_async 语义）：song_key 给定时写
         那首歌的旁挂文件（任意曲预配），缺省写当前装载曲；仅当目标=当前
         装载曲时热更新 live 映射。"""
+        rt = self.insts.get(inst)
+        if rt is None:
+            return "未知乐器：%s" % inst
         if song_key:
             tgt = self._kbd_edit_target(song_key)
             if tgt is None:
                 return "曲目不在素材库"
-            path, pid = tgt[0], tgt[1]
+            path, ptid = tgt[0], tgt[1]
         else:
             if not self.cur_song_path:
                 return "当前没有打开的工程"
-            path, pid = self.cur_song_path, self.cur_point_id
-        key = "ax" if inst == "ax" else "slots"
+            path, ptid = self.cur_song_path, self.cur_point_id
+        key = rt.manifest["slotKey"]
         clean = {}
         for k, v in (slots or {}).items():
             if not (str(k).isdigit() and isinstance(v, dict)):
@@ -3036,7 +3323,7 @@ class App:
                     return "%s 须为 0-127" % f.upper()
                 slot[f] = x
             clean[int(k)] = slot
-        kbd_auto.save_slots(path, clean, key=key, point_id=pid)
+        kbd_auto.save_slots(path, clean, key=key, point_id=ptid)
         if getattr(self, "_kbd_song_cache", None) is not None:
             self._kbd_cache_gen = getattr(self, "_kbd_cache_gen", {})
             # 代际失效键与缓存键统一：song_key=None（存当前装载曲）时按
@@ -3046,22 +3333,16 @@ class App:
                 self._kbd_cache_gen.get(gen_key, 0) + 1
             # 缓存半边更新而非 pop：pop 会让下一次 /kbd?song= 必答 loading
             # → 前端整栏清空重建（滚动重置+空面板 ~700ms，用户实测卡顿源）。
-            # 保存手里就有权威数据，按 inst 替换缓存元组对应半边；无缓存项
-            # （该曲从未经编辑面板装载过）不动，下次 GET 装载一次即入缓存
+            # 保存手里就有权威数据，替换该乐器的半边；无缓存项（该曲从未
+            # 经编辑面板装载过）不动，下次 GET 装载一次即入缓存
             cached = self._kbd_song_cache.get(gen_key)
             if cached is not None:
-                jn, axc = cached
-                self._kbd_song_cache[gen_key] = (
-                    clean if key == "slots" else jn,
-                    clean if key == "ax" else axc)
-        if (path, pid) == (self.cur_song_path, self.cur_point_id):
+                self._kbd_song_cache[gen_key] = dict(cached, **{inst: clean})
+        if (path, ptid) == (self.cur_song_path, self.cur_point_id):
             with self._load_lock:
-                if (path, pid) == (self.cur_song_path,
-                                   self.cur_point_id):  # 锁内复核：IO 期间切歌不串写
-                    if inst == "ax":
-                        self.ax_slots = clean
-                    else:
-                        self.slots = clean
+                if (path, ptid) == (self.cur_song_path,
+                                    self.cur_point_id):  # 锁内复核：IO 期间切歌不串写
+                    rt.slots = clean
         return None
 
     def _pl_cmd_web(self, op, key, payload=None):
@@ -3593,16 +3874,21 @@ class App:
                         and self.watch.is_transport_live():
                     self.q.put("全停核验：走带仍在播放，停止键未生效，"
                                "请手动停止 DAW")
-            # 对两琴发静音序列（All Notes Off/踏板抬/全发声关）：DAW 自动化
+            # 对各琴发静音序列（All Notes Off/踏板抬/全发声关）：DAW 自动化
             # 轨的 CC64 延音或挂留音不随走带停止消失（QLab Panic 同款安全网）
-            for sw, cfg in ((self.switcher, self.jcfg),
-                            (self.ax_switcher, self.axcfg)):
-                if sw is not None:
-                    sw.submit_msgs(panic_quiet_msgs(cfg), "全停静音")
-                    if hasattr(sw, "reset"):
-                        sw.reset()  # 静场=琴可能被断电/面板改动，bank/模式
-                                    # 记账作废，下一触发发全序列（hasattr 兼
-                                    # 容测试桩；真类恒有）
+            for rt in self.insts.values():
+                sw = rt.switcher
+                if sw is None:
+                    continue
+                try:    # 单个插件构造序列抛异常不得跳过后续乐器与归零链
+                    sw.submit_msgs(rt.plugin.panic_msgs(rt.cfg), "全停静音")
+                except Exception as e:
+                    self.q.put("%s 全停静音序列构造失败：%s"
+                               % (rt.name, _err(e)))
+                if hasattr(sw, "reset"):
+                    sw.reset()  # 静场=琴可能被断电/面板改动，bank/模式
+                                # 记账作废，下一触发发全序列（hasattr 兼
+                                # 容测试桩；真类恒有）
             # 移调归零（跨歌同款：全停=两琴回安全态）。走带已被用户重新起播
             # 则不动：段内移调是此时应有的状态，归零=演出中错音。
             # 时码不可用（端口未配/从未收到 QF）=走带状态未知：不能按
@@ -3818,7 +4104,8 @@ class App:
                 self.kb_port = None
                 self.kb_err = ""
             if (self.kb_hint and self.kb_port is None
-                    and self.switcher is not None):
+                    and any(rt.switcher is not None
+                            for rt in self.insts.values())):
                 try:
                     self.kb_port = kbd_auto.RawMidiIn(self.kb_hint,
                                                       self._on_kb_msg)
@@ -4169,8 +4456,7 @@ class App:
             i, k, e = hit
             self.cur = i
             with self._load_lock:   # 清空+代际递增原子化（同 _switch）
-                self.slots = {}
-                self.ax_slots = {}
+                self._clear_inst_slots()
                 self.cur_point_id = None
                 self._load_gen = getattr(self, "_load_gen", 0) + 1
                 gen = self._load_gen
@@ -4188,8 +4474,7 @@ class App:
         self.cur = None
         self.cur_song_path = None
         self.cur_point_id = None
-        self.slots = {}
-        self.ax_slots = {}
+        self._clear_inst_slots()
         if self.watch is not None:
             self.watch.reset()
             self.watch.set_duration(0, 0.0)   # 游离歌坐标未知：左偏移一并清
@@ -4214,8 +4499,7 @@ class App:
                 d_file, left = _read_span(path)
                 d = self.durations.get(key) or d_file or 0.0
             pid = pt["id"] if pt is not None else None
-            slots = kbd_auto.load_slots(path, point_id=pid)
-            ax = kbd_auto.load_slots(path, "ax", point_id=pid)
+            loaded = self._load_inst_slots(path, pid)
             with self._load_lock:
                 if gen != self._load_gen:
                     return              # 已被更新的一次装载/切歌取代
@@ -4233,8 +4517,10 @@ class App:
                         # _repick_by_position 已按位置选段，此处再写会与它
                         # 竞态互相覆写（时长 0=推进暂闭，对位 tick 随后填）
                         self.watch.set_duration(0, 0.0)
-                self.slots = slots
-                self.ax_slots = ax
+                for ipid, s in loaded.items():
+                    rt = self.insts.get(ipid)
+                    if rt is not None:       # 期间热重载移除：丢弃该段
+                        rt.slots = s
                 self.cur_song_path = path
                 self.cur_point_id = pid
         threading.Thread(target=run, daemon=True).start()
@@ -4247,19 +4533,17 @@ class App:
         with self._load_lock:
             self._load_gen = getattr(self, "_load_gen", 0) + 1
             gen = self._load_gen
-        slots = kbd_auto.load_slots(e["path"], point_id=pid)
-        ax = kbd_auto.load_slots(e["path"], "ax", point_id=pid)
+        loaded = self._load_inst_slots(e["path"], pid)
         with self._load_lock:
             if gen != self._load_gen:
                 return          # 已被更新的装载/切歌取代：由后来者落位
-            self.slots = slots
-            self.ax_slots = ax
+            for ipid, s in loaded.items():
+                rt = self.insts.get(ipid)
+                if rt is not None:           # 期间热重载移除：丢弃该段
+                    rt.slots = s
             self.cur_song_path = e["path"]
             self.cur_point_id = pid
-            for sw in (getattr(self, "switcher", None),
-                       getattr(self, "ax_switcher", None)):
-                if sw:
-                    sw.bump()   # 作废队列里旧代际槽位请求（防切歌后旧音色迟到）
+            self._bump_switchers()   # 作废队列里旧代际槽位请求（防旧音色迟到）
 
     def _repoint(self, j, e, why):
         """指针改指同工程点条目 j（时长缓存复用；音色映射按点粒度重装载

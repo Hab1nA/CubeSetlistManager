@@ -12,6 +12,7 @@ import types
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import setlist_gui
+import _inst_helpers as _inst
 
 
 class _FakeWatch:
@@ -70,12 +71,12 @@ def _app(name="X", durs=None, pl=("a", "b")):
                   "b": {"name": "Y", "path": "/p2"}}
     app.durations = durs if durs is not None else {}
     app.watch = _FakeWatch()
-    app.slots, app.ax_slots = {"keep": 1}, {"keep": 1}
+    app.insts = _inst.make_insts()
+    for rt in app.insts.values():
+        rt.slots = {"keep": 1}
     app.cur_song_path = "/old"
     app.cur = 99
-    app.juno_shift = app.ax_shift = 0     # _adopt 跨工程归零触及（桩=无收发器）
     app.mtc = None                        # _adopt 位置感知（段采纳）触及
-    app._shift_reset = lambda: setlist_gui.App._shift_reset(app)
     app.q = app.logs = _Q()
     app.calls = queue.Queue()       # 装载完成回调（_refresh）走这里
     import threading as _th
@@ -83,6 +84,7 @@ def _app(name="X", durs=None, pl=("a", "b")):
     app._refresh = lambda: app.logs.append("<refresh>")
     app.points = {}                 # _resolve_entry 触及（pt 条目解析）
     # SimpleNamespace 无类方法解析：显式绑定真实现（装载半程要真跑）
+    _inst.bind(app)                 # 注册表/移调方法（_adopt 归零/清槽触及）
     app._adopted_load = lambda key, gen: \
         setlist_gui.App._adopted_load(app, key, gen)
     app._resolve_entry = lambda key: \
@@ -115,14 +117,15 @@ def test_adopt_match(monkeypatch):
                         lambda p: (0.0, 120.0))
     loaded = []
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: loaded.append(p) or {"s": 1})
+                        lambda p, kind=None, point_id=None, **kw:
+                        loaded.append(p) or {"s": 1})
     app = _app()
     fed = []
     app.score_server = types.SimpleNamespace(preload=lambda s: fed.append(s))
     setlist_gui.App._adopt(app, "Y")
     assert app.cur == 1                      # 指针指到命中的那首（立即）
     assert _wait(app, lambda: app.cur_song_path == "/p2"
-                 and app.slots == {"s": 1})
+                 and app.insts["juno"].slots == {"s": 1})
     _drain(app)
     assert app.durations["b"] == 120.0
     assert app.watch.durs == [120.0]         # 时长就位（不复位：位置自证）
@@ -131,7 +134,7 @@ def test_adopt_match(monkeypatch):
     #   ——装载 IO 窗口里旧工程的时码尾流重灌的位置，必须在此时兜住，
     #   否则旧位置穿越新歌坐标系（旧位置≥新时长 95% 会确定性跳歌）
     assert loaded == ["/p2", "/p2"]          # JUNO + AX 槽都按新工程装载
-    assert app.ax_slots == {"s": 1}
+    assert app.insts["ax"].slots == {"s": 1}
     assert any("已跟随" in m for m in app.logs)
     assert fed == ["Y"]                      # 手动跟随=当前歌变更，预载同步
 
@@ -140,7 +143,7 @@ def test_adopt_match_keeps_manual_duration(monkeypatch):
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (5.0, 120.0))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app = _app(durs={"a": 42.0})
     setlist_gui.App._adopt(app, "X")
     assert _wait(app, lambda: app.cur_song_path == "/p1")
@@ -159,7 +162,7 @@ def test_adopt_miss_clears(monkeypatch):
     app.score_server = types.SimpleNamespace(preload=lambda s: fed.append(s))
     setlist_gui.App._adopt(app, "别的歌")
     assert app.cur is None and app.cur_song_path is None
-    assert app.slots == {} and app.ax_slots == {}
+    assert all(rt.slots == {} for rt in app.insts.values())
     assert app.watch.resets == 1 and app.watch.durs == [0]
     assert fired == [] and any("不在播放列表" in m for m in app.logs)
     assert fed == [None]                     # 游离清歌名
@@ -169,7 +172,7 @@ def test_adopt_duplicate_name_takes_first(monkeypatch):
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (0.0, 0.0))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app = _app(pl=("a", "b"))
     app.by_key["b"] = {"name": "X", "path": "/p2"}   # 同名歌取靠前项
     setlist_gui.App._adopt(app, "X")
@@ -202,7 +205,7 @@ def _pt_app(pl, pts, cur=0, pos=None):
     app.calls = queue.Queue()
     app.cur_song_path = "/pA"
     app.cur_point_id = None            # _repoint 点粒度槽位重装载触及
-    app.slots, app.ax_slots = {}, {}
+    app.insts = _inst.make_insts()
     import threading as _th
     app._load_lock = _th.Lock()
     app._goto_ack = None               # GOTO 在途闸（repick 触及）
@@ -215,6 +218,7 @@ def _pt_app(pl, pts, cur=0, pos=None):
         setlist_gui.App._repoint(app, j, e, why)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    _inst.bind(app)
     return app
 
 
@@ -434,7 +438,7 @@ def test_adopt_pt_entry_defers_coords(monkeypatch):
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (0.0, 120.0))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     app = _app(pl=("pt:a#1",))
     app.points = {"a": {"enabled": True, "counter": 1,
                         "points": [{"id": 1, "name": "定位点1",
@@ -618,7 +622,7 @@ def test_startup_restore_preloads_score_song(monkeypatch, tmp_path):
     monkeypatch.setattr(setlist_gui.points, "load_points",
                         lambda d: (setlist_gui.points.empty_data(), None))
     monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda p, kind=None, point_id=None: {})
+                        lambda p, kind=None, point_id=None, **kw: {})
     monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
                         lambda p: (0.0, 120.0))
     monkeypatch.setattr(setlist_gui.daw_ctrl, "current_project",

@@ -12,14 +12,15 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
 import websocket
 
 CDP = 9233
-EXE = os.path.join("dist", "Cube Setlist Manager",
-                   "Cube Setlist Manager.exe")
+EXE = os.environ.get("SMOKE_EXE") or os.path.join(
+    "dist", "Cube Setlist Manager", "Cube Setlist Manager.exe")
 assert os.path.exists(EXE), EXE
 CFG = pathlib.Path(EXE).parent / "config.json"
 
@@ -115,6 +116,66 @@ try:
         "dt:!!document.getElementById('dt-body'),"
         "logCard:!!document.getElementById('logcard')&&"
         "!!document.getElementById('logcard').closest('#p-console')}")
+    expect = int(os.environ.get("SMOKE_INSTS", "2"))
+    # 前次冒烟中途崩溃可能残留已导入的 smoke 插件：先清一次再计数
+    #（best-effort，无残留时该删除请求返回业务错误属正常）
+    js("await fetch('/plugins/delete',{method:'POST',"
+       "headers:{'Content-Type':'application/json'},"
+       "body:JSON.stringify({id:'smoke'})}).catch(()=>{})")
+    checks["inst-defs"] = js(
+        "const r=await fetch('/instruments');const d=await r.json();"
+        "return (d.defs||[]).length===%d && (d.errors||[]).length===0"
+        % expect)
+    checks["inst-ui"] = js(
+        "document.querySelector('.b-kbd').click();"
+        "return document.querySelectorAll('#inst-ports .card').length===%d"
+        " && document.querySelectorAll('#inst-shift-cols .shift-col').length"
+        "===%d && document.querySelectorAll('#inst-counts span').length===%d"
+        % (expect, expect, expect))
+    checks["inst-cards"] = js(
+        "document.querySelector('.b-kbd').click();"
+        "if(document.getElementById('inst-plugin-card')===null)return false;"
+        "const n=document.querySelectorAll('#inst-cards .inst-card').length;"
+        "const d=document.querySelectorAll('#inst-cards .inst-del').length;"
+        "const tops=[...document.querySelectorAll('#inst-cards .inst-card')]"
+        ".map(c=>Math.round(c.getBoundingClientRect().top));"
+        "const same=tops.every(t=>t===tops[0]);"
+        "return n===%d && d===%d && same"
+        " && !!document.getElementById('inst-import')"
+        % (expect, expect))
+    # 打包版导入/删除热重载：临时 .py → 导入后 defs+1 → 删除后回原数
+    smoke_src = pathlib.Path(tempfile.gettempdir()) / (
+        "smoke_plugin_%d.py" % os.getpid())
+    smoke_src.write_text(
+        "# -*- coding: utf-8 -*-\n"
+        "import kbd_auto\n"
+        "MANIFEST = {'id': 'smoke', 'name': 'Smoke', 'api': 1,\n"
+        "            'configKey': 'smoke', 'slotKey': 'smoke',\n"
+        "            'defaults': dict(inHint='S', outHint='S'),\n"
+        "            'slots': {'from': 120, 'to': 121}}\n"
+        "class Instrument(kbd_auto.InstrumentBase):\n"
+        "    MANIFEST = MANIFEST\n"
+        "    def switch_msgs(self, slot, cfg): return []\n"
+        "    def shift_msgs(self, total, cfg): return []\n",
+        encoding="utf-8")
+    checks["plugin-import"] = js(
+        "const r=await fetch('/plugins/import',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({path:%s})});"
+        "if(!r.ok)return false;"
+        "const d=await (await fetch('/instruments')).json();"
+        "return (d.defs||[]).length===%d"
+        % (json.dumps(str(smoke_src)), expect + 1))
+    checks["plugin-delete"] = js(
+        "const r=await fetch('/plugins/delete',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({id:'smoke'})});"
+        "const d=await (await fetch('/instruments')).json();"
+        "return r.ok && (d.defs||[]).length===%d" % expect)
+    try:
+        smoke_src.unlink()
+    except OSError:
+        pass
     checks["errs"] = js("return window.__errs||[]")
     ws.close()
     bad = [k for k, v in checks.items()

@@ -74,6 +74,10 @@ class ScoreServer:
         self._post = post or self._http_post
         self.song = None            # 当前歌名（切歌完成时 preload 记下）
         self.last = None            # 最近一次信号结果（设置页状态行）
+        # 翻谱口上与 cue 抢音的音符=web_remote 在该口的消费集（48/49 翻页
+        # 命令 + 72-81 设备槽位）。乐器音色槽位/移调键只走 Keyboard
+        # Automation 口，不占此口，不并入；保留 set 类型供设置页下发。
+        self.reserved = set(TURN_NOTES)
         self.apply(cfg)
         self.q = queue.Queue()          # song=预载（可丢），cue=准点信号
         threading.Thread(target=self._loop, daemon=True).start()
@@ -88,7 +92,7 @@ class ScoreServer:
         self.bars = max(0, min(8, cfg_int(c.get("bars"), 2)))
         self._target = None
         if self.enabled:
-            if self.note in TURN_NOTES:
+            if self.note in self.reserved:
                 self.enabled = False
                 self._report("谱面服务器未启用：启动音符 %d 与翻谱音符冲突"
                              % self.note)

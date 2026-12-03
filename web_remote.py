@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cpr_meta
 import hotspot
+import instruments
 import kbd_auto
 import mr_deploy
 import obs_ctrl
@@ -129,11 +130,16 @@ def parse_silence_ms(v, default=50):
 
 def valid_push_ip(ip):
     """推送目标只认点分 IPv4 的私网段（热点网段=RFC1918）与环回（本机自测
-    假翻谱设备用）；公网与链路本地（169.254，含云元数据地址）一律拒发。"""
+    假翻谱设备用）；Tailscale 的 100.64/10 CGNAT 段视同私网（能进 tailnet
+    的都过网关认证；个别运营商网关也可能把该段下发给局域网设备，风险面
+    与误接 RFC1918 共享 Wi-Fi 同类，且有开关+限流兜底）；公网与
+    链路本地（169.254，含云元数据地址）一律拒发。"""
     parts = str(ip or "").split(".")
     if len(parts) != 4:
         return False
-    try:
+    if not all(p.isdigit() for p in parts):   # 拒前导零/符号：int("010")
+        return False                          # 放行但 getaddrinfo 按八进制
+    try:                                      # 解析 8.0.0.1，判定≠实际目标
         o = [int(p) for p in parts]
     except ValueError:
         return False
@@ -141,7 +147,8 @@ def valid_push_ip(ip):
         return False
     a, b = o[0], o[1]
     return (a == 10 or (a == 192 and b == 168)
-            or (a == 172 and 16 <= b <= 31) or a == 127)
+            or (a == 172 and 16 <= b <= 31) or a == 127
+            or (a == 100 and 64 <= b <= 127))
 
 
 # 入站来源门与 valid_push_ip 同规则：/pedal/event 注入的是「按键」而非
@@ -1675,8 +1682,21 @@ class _Handler(BaseHTTPRequestHandler):
             self._run_on_app(lambda: None, result_fn=lambda:
                              self.server.app._kbd_get_web(song_key))
         elif path == "/kbd/record":
-            self._run_on_app(lambda: None,
-                             result_fn=self.server.app._kbd_record_poll_web)
+            # 纯内存读（录制会话快照）：HTTP 线程直出。轮询 300ms 一拍
+            # 不再经 Tk 排队（主线程忙时轮询被顺延）
+            try:
+                self._json(200, self.server.app._kbd_record_poll_web())
+            except Exception as e:
+                self._json(500, {"error": _err(e)})
+        elif path == "/instruments":
+            # 乐器插件面（乐器页栏）：声明清单 + 装载错误 + 插件目录。
+            # 纯内存快照，HTTP 线程直出（不碰 Tk）
+            app = self.server.app
+            defs = getattr(app, "_inst_defs", None)
+            self._json(200, {"defs": defs() if defs else [],
+                             "errors": list(getattr(app, "_inst_errors",
+                                                    []) or []),
+                             "dir": str(instruments.user_dir())})
         elif path == "/state":
             snap = getattr(self.server.app, "_web_snap", None) or {}
             self._json(200, snap)
@@ -1754,6 +1774,8 @@ class _Handler(BaseHTTPRequestHandler):
                           (self._h_kbd_record, "/kbdrecord"),
                           (self._h_checkpath, "/checkpath"),
                           (self._h_slot_set, "/slotset"),
+                          (self._h_plugin_import, "/plugins/import"),
+                          (self._h_plugin_delete, "/plugins/delete"),
                           (self._h_vjloop, "/vjloop"),
                           (self._h_shift, "/shift")):
                 if path == p:
@@ -1836,15 +1858,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._run_on_app(lambda: app._set_video_mode(note, mode))
 
     def _h_shift(self, body, _ip):
-        """键盘页移调卡点击：inst=juno|ax，delta=±1 半音/±12 八度步进，
-        0=归零；执行在 Tk 线程。"""
+        """乐器页移调卡点击：inst=乐器插件 id（juno/ax/导入插件），
+        delta=±1 半音/±12 八度步进，0=归零；执行在 Tk 线程。"""
         app = self.server.app
         inst, delta = body.get("inst"), body.get("delta")
+        insts = getattr(app, "insts", None) or {}
         # bool 是 int 子类：True 会被当成 1 步进，显式拒
-        if inst not in ("juno", "ax") or isinstance(delta, bool) \
+        if not isinstance(inst, str) or inst not in insts \
+                or isinstance(delta, bool) \
                 or not isinstance(delta, int) \
                 or delta not in (-12, -1, 0, 1, 12):
-            self._json(400, {"error": "参数应为 inst(juno/ax) 与 "
+            self._json(400, {"error": "参数应为 inst(已装载乐器) 与 "
                                       "delta(-12/-1/0/1/12)"})
             return
         self._run_on_app(lambda: app._shift_step(inst, delta))
@@ -2070,10 +2094,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not ip.startswith("127."):
             self._json(403, {"error": "仅限本机操作"})
             return
-        if str(body.get("kind") or "") == "file":
+        kind = str(body.get("kind") or "")
+        if kind == "file":
             fn = getattr(app, "_pickfile_web", None)
             if fn is None:
                 self._json(403, {"error": "当前宿主不支持文件选择"})
+                return
+        elif kind == "py":
+            fn = getattr(app, "_pickplugin_web", None)
+            if fn is None:
+                self._json(403, {"error": "当前宿主不支持插件导入"})
                 return
         else:
             fn = getattr(app, "_pickdir_web", None)
@@ -2081,6 +2111,31 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "当前宿主不支持目录选择"})
                 return
         self._run_on_app(lambda: None, result_fn=fn, timeout=180.0)
+
+    def _h_plugin_import(self, body, ip):
+        """导入乐器插件：把 .py 复制进插件目录并热重载。安装代码=高权
+        动作，仅限本机 loopback（与 /pickdir、/exit 同门）。"""
+        app = self.server.app
+        if not ip.startswith("127."):
+            self._json(403, {"error": "仅限本机操作"})
+            return
+        fn = getattr(app, "_plugin_import_web", None)
+        if fn is None:
+            self._json(403, {"error": "当前宿主不支持插件导入"})
+            return
+        self._run_on_app(lambda: fn(body.get("path")), timeout=30.0)
+
+    def _h_plugin_delete(self, body, ip):
+        """删除乐器插件文件（仅插件目录内，目录外拒绝）：与导入同门。"""
+        app = self.server.app
+        if not ip.startswith("127."):
+            self._json(403, {"error": "仅限本机操作"})
+            return
+        fn = getattr(app, "_plugin_delete_web", None)
+        if fn is None:
+            self._json(403, {"error": "当前宿主不支持插件删除"})
+            return
+        self._run_on_app(lambda: fn(body.get("id")), timeout=30.0)
 
     def _h_pedal_set(self, body, _ip):
         self._run_on_app(lambda: self.server.app._pedal_apply_web(body))
@@ -2100,18 +2155,31 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_kbd_set(self, body, _ip):
         self._run_on_app(lambda: self.server.app._kbd_apply_web(body))
 
+    def _def_inst(self, app, body):
+        """载荷缺 inst：取注册表首个乐器（前端恒带；兼容旧客户端）。
+        非字符串 id 一律回报空串（下游 400 未知乐器），不得静默落到首件。"""
+        inst = body.get("inst")
+        if isinstance(inst, str) and inst:
+            return inst
+        if inst not in (None, ""):
+            return ""
+        insts = getattr(app, "insts", None) or {}
+        return next(iter(insts), "")
+
     def _h_kbd_test(self, body, _ip):
         note = body.get("note")
         if isinstance(note, bool) or not isinstance(note, int):
             self._json(400, {"error": "note 应为整数"})
             return
-        self._run_on_app(lambda: self.server.app._kbd_test_web(
-            str(body.get("inst") or "juno"), note,
+        app = self.server.app
+        self._run_on_app(lambda: app._kbd_test_web(
+            self._def_inst(app, body), note,
             song_key=body.get("songKey") or None))
 
     def _h_slot_set(self, body, _ip):
-        self._run_on_app(lambda: self.server.app._slots_save_web(
-            str(body.get("inst") or "juno"), body.get("slots") or {},
+        app = self.server.app
+        self._run_on_app(lambda: app._slots_save_web(
+            self._def_inst(app, body), body.get("slots") or {},
             song_key=body.get("songKey") or None))
 
     def _h_checkpath(self, body, ip):
@@ -2149,9 +2217,21 @@ class _Handler(BaseHTTPRequestHandler):
         self._ok()
 
     def _h_kbd_record(self, body, _ip):
-        """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。"""
-        self._run_on_app(lambda: self.server.app._kbd_record_web(
-            str(body.get("inst") or "juno"), stop=bool(body.get("stop"))))
+        """录制（琴上捕获）：POST 启动/停止（stop=true 关口保留最后值）。
+        不走 Tk 线程：midiInOpen 在设备未连/口被占时实测阻塞 3s+（run_io
+        超时窗），旧路把整个主线程（走带轮询/界面）一起冻住；这里在 HTTP
+        线程等，前端录制定格态不受影响。"""
+        app = self.server.app
+        try:
+            r = app._kbd_record_web(
+                self._def_inst(app, body), stop=bool(body.get("stop")))
+        except Exception as e:
+            self._json(400, {"error": _err(e)})
+            return
+        if r:
+            self._json(400, {"error": r})
+        else:
+            self._ok()
 
     def _h_pedal(self, body, ip):
         """平板转发的踩钉事件包（远程踩钉冗余路）：有线踏板接平板 → APP

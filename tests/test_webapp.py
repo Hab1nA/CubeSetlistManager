@@ -3,12 +3,16 @@
 stub App（test_manual_adopt/_FakeWebApp 同款手法，不启 Tk）。"""
 import http.client
 import json
+import os
 import pathlib
 import queue
+import shutil
 import sys
 import threading
 import time
 import types
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -18,8 +22,19 @@ import obs_ctrl
 import pedal
 import setlist_gui as sg
 import web_remote
+import _inst_helpers as _inst
+from plugins import ax09_lucina as ax_p
+from plugins import juno_ds88 as juno_p
 
 _LOOPBACK = "127.0.0.1"
+
+
+def _rt(mod):
+    plugin = mod.Instrument()
+    return kbd_auto.InstRuntime(plugin,
+                                dict(plugin.MANIFEST["defaults"]))
+
+
 
 
 class _Q:
@@ -834,8 +849,7 @@ class _PedalApp:
         self._pedal_learn_start_err = None
         self._pedal_learn_start_t = 0.0
         self.calls = _SyncCalls()
-        self.jcfg = dict(kbd_auto.DEFAULT_JUNO)
-        self.axcfg = dict(kbd_auto.DEFAULT_AX)
+        self.insts = {r.id: r for r in (_rt(juno_p), _rt(ax_p))}
         self._persist_config = lambda **k: None
         self.q = _Q()
 
@@ -974,35 +988,40 @@ def test_pedal_learn_async_start():
 
 def test_kbd_web_song_slots_and_validation(tmp_path):
     """D1/D5：songKey 定向保存任意曲、装载曲热更新、MSB/LSB 校验、
-    脏缓存失效。"""
+    脏缓存失效（缓存形状=按乐器的字典）。"""
     import kbd_auto
     a_cpr = tmp_path / "a.cpr"
     a_cpr.write_text("", encoding="utf-8")
     b_cpr = tmp_path / "b.cpr"
     b_cpr.write_text("", encoding="utf-8")
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
     fake = types.SimpleNamespace(
         by_key={"A/歌一": {"key": "A/歌一", "team": "A", "name": "歌一",
                            "path": str(a_cpr)},
                 "B/歌二": {"key": "B/歌二", "team": "B", "name": "歌二",
                            "path": str(b_cpr)}},
-        cur_song_path=str(a_cpr), slots={}, ax_slots={}, cur_point_id=None,
+        insts={"juno": juno_rt, "ax": ax_rt},
+        cur_song_path=str(a_cpr), cur_point_id=None,
         _load_lock=threading.Lock(), _kbd_song_key=lambda: "A/歌一")
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
-    fake._kbd_song_cache = {"B/歌二": ({}, {})}
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
+    fake._kbd_song_cache = {"B/歌二": {"juno": {}, "ax": {}}}
     # 未装载目标曲也能保存（song_key 定向）
     assert sg.App._slots_save_web(
         fake, "ax", {"84": {"pc": 5, "msb": 87}}, song_key="B/歌二") is None
     loaded = kbd_auto.load_slots(str(b_cpr), "ax")
     assert loaded[84]["msb"] == 87
-    assert fake.ax_slots == {}            # 非装载曲：live 映射不动
+    assert ax_rt.slots == {}              # 非装载曲：live 映射不动
     # 脏缓存=半边原位更新（权威数据直接回写）：下次 GET 不再走 loading 往返
-    assert fake._kbd_song_cache["B/歌二"] == ({}, {84: {"pc": 5, "msb": 87}})
+    assert fake._kbd_song_cache["B/歌二"] == {
+        "juno": {}, "ax": {84: {"pc": 5, "msb": 87}}}
     # 装载曲保存：热更新 live
     assert sg.App._slots_save_web(
         fake, "juno", {"72": {"pc": 63}}, song_key="A/歌一") is None
-    assert fake.slots == {72: {"pc": 63}}
+    assert juno_rt.slots == {72: {"pc": 63}}
     assert kbd_auto.load_slots(str(a_cpr))[72]["pc"] == 63
     # D5 校验：PC/MSB/LSB 越界拒绝
     for bad in ({"72": {"pc": 128}}, {"72": {"pc": 5, "msb": 128}},
@@ -1012,6 +1031,422 @@ def test_kbd_web_song_slots_and_validation(tmp_path):
                                   song_key="X/不在库") == "曲目不在素材库"
     # 装载曲缺省路径（song_key=None）沿用旧行为
     assert sg.App._slots_save_web(fake, "juno", {}) is None
+    # 未知乐器 id：明确报错（外部插件被删后的陈旧前端）
+    assert sg.App._slots_save_web(fake, "ghost", {}) == "未知乐器：ghost"
+
+
+class _DemoPlugin(kbd_auto.InstrumentBase):
+    MANIFEST = {"id": "demo", "name": "Demo", "configKey": "demo",
+                "slotKey": "demo",
+                "defaults": {"inHint": "D", "outHint": "D"},
+                "slots": {"from": 100, "to": 101}}
+
+    def switch_msgs(self, slot, cfg):
+        return []
+
+    def shift_msgs(self, total, cfg):
+        return []
+
+
+def test_reload_instruments_preserves_state(monkeypatch):
+    """热重载：同名乐器保留配置/槽位/移调记账，移除的乐器停收发器（等
+    收尾），新增按 config 段建默认；新收发器在换引用前建好；端口快照与
+    编辑缓存作废，装载代际抬升。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    juno_rt.switcher = _inst.FakeSwitcher()
+    ax_rt.switcher = _inst.FakeSwitcher()
+    juno_rt.slots = {72: {"pc": 1}}
+    juno_rt.shift, juno_rt.shift_ack = 3, 3
+    ax_rt.slots = {84: {"pc": 2}}
+    old_juno_sw, old_ax_sw = juno_rt.switcher, ax_rt.switcher
+    created = []
+
+    class _NewSw:
+        def __init__(self, plugin, cfg, log, on_result=None):
+            self.plugin, self.cfg = plugin, cfg
+            self.stopped = False
+            created.append(self)
+
+        def stop(self, wait=False):
+            self.stopped = True
+
+    app = types.SimpleNamespace(
+        insts={"juno": juno_rt, "ax": ax_rt}, q=_Q(),
+        _inst_errors=[], _inst_routes={}, _on_kb_result=lambda d, e: None,
+        _load_lock=threading.Lock(), _load_gen=7,
+        _kbd_ports_snap=(1, 2, 3), _kbd_song_cache={"A": {}},
+        _kbd_cache_gen={"A": 1}, _kb_warned={1}, _pre_warned={2})
+    monkeypatch.setattr(sg.instruments, "load_plugins",
+                        lambda: ({"juno": juno_p.Instrument(),
+                                  "demo": _DemoPlugin()}, ["warn"]))
+    # mock 装载同步清快照表：防其它测试真实装载的残留快照改判这里的桩
+    monkeypatch.setattr(sg.instruments, "_MANS", {})
+    monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _NewSw)
+    monkeypatch.setattr(sg, "_load_config",
+                        lambda: {"demo": {"inHint": "D2"}})
+    assert sg.App._reload_instruments(app) is None
+    assert set(app.insts) == {"juno", "demo"}
+    assert app.insts["juno"].slots == {72: {"pc": 1}}       # 槽位保留
+    assert app.insts["juno"].shift == 3                     # 移调记账保留
+    assert app.insts["demo"].cfg["inHint"] == "D2"          # 新琴读 config 段
+    assert old_juno_sw.stopped and old_ax_sw.stopped        # 旧线程停
+    assert old_juno_sw.stop_wait and old_ax_sw.stop_wait    # 等收尾再换引用
+    # 新收发器在换引用前已建好（触发无「未就绪」空窗）
+    assert all(rt.switcher in created for rt in app.insts.values())
+    assert app._inst_errors == ["warn"]
+    assert app._load_gen == 8                               # 装载代际抬升
+    assert app._kbd_ports_snap is None and app._kbd_song_cache is None
+    assert app._kbd_cache_gen == {} and app._kb_warned == set()
+
+
+def test_reload_persists_import_order(monkeypatch):
+    """热导入按用户导入顺序追加并落盘 instrumentOrder；UI 用的 self.plugins
+    顺序随之变化（先导入的 AX 在前）。"""
+    class _Sw:
+        def __init__(self, plugin, cfg, log, on_result=None):
+            self.stopped = False
+
+        def stop(self, wait=False):
+            self.stopped = True
+
+    saved = {}
+    app = types.SimpleNamespace(
+        insts={}, q=_Q(), _inst_errors=[], _inst_routes={},
+        _on_kb_result=lambda d, e: None, _load_lock=threading.Lock(),
+        _load_gen=0, _kbd_ports_snap=None, _kbd_song_cache=None,
+        _kbd_cache_gen={}, _kb_warned=set(), _pre_warned=set(),
+        _inst_order=["ax"], _persist_config=lambda **kw: saved.update(kw))
+    monkeypatch.setattr(sg.instruments, "load_plugins",
+                        lambda: ({"juno": juno_p.Instrument(),
+                                  "ax": ax_p.Instrument()}, []))
+    monkeypatch.setattr(sg.instruments, "_MANS", {})   # 同上：mock 装载
+    monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _Sw)
+    monkeypatch.setattr(sg, "_load_config", lambda: {})
+    assert sg.App._reload_instruments(app) is None
+    assert list(app.plugins) == ["ax", "juno"]     # 导入序列优先
+    assert saved["instrumentOrder"] == ["ax", "juno"]
+
+
+def test_reload_instruments_loads_new_plugin_slots(tmp_path, monkeypatch):
+    """热导入的新插件要接上当前曲已有映射：live 槽位为空会让前端以空
+    快照录一个槽，整段覆盖盘上旧映射（数据破坏）。"""
+    cpr = tmp_path / "SongA.cpr"
+    cpr.write_text("RIF2", encoding="utf-8")
+    kbd_auto.save_slots(cpr, {100: {"msb": 1, "lsb": 2, "pc": 5}},
+                        key="demo")
+
+    class _Sw:
+        def __init__(self, plugin, cfg, log, on_result=None):
+            self.stopped = False
+
+        def stop(self, wait=False):
+            self.stopped = True
+
+    app = types.SimpleNamespace(
+        insts={}, q=_Q(), _inst_errors=[], _inst_routes={},
+        _on_kb_result=lambda d, e: None, _load_lock=threading.Lock(),
+        _load_gen=0, _kbd_ports_snap=None, _kbd_song_cache=None,
+        _kbd_cache_gen={}, _kb_warned=set(), _pre_warned=set(),
+        cur_song_path=str(cpr), cur_point_id=None)
+    monkeypatch.setattr(sg.instruments, "load_plugins",
+                        lambda: ({"demo": _DemoPlugin()}, []))
+    monkeypatch.setattr(sg.instruments, "_MANS", {})   # 同上：mock 装载
+    monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _Sw)
+    monkeypatch.setattr(sg, "_load_config", lambda: {})
+    assert sg.App._reload_instruments(app) is None
+    assert app.insts["demo"].slots == {100: {"msb": 1, "lsb": 2, "pc": 5}}
+
+
+def test_plugin_import_rolls_back_bad_file(tmp_path, monkeypatch):
+    """坏插件回滚：文件复制后装载报错即删文件并再重载，不留无删除入口
+    的死文件；返回装载错误。"""
+    pdir = tmp_path / "plugins"
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    reloads = []
+    app = types.SimpleNamespace(_inst_errors=[], plugins={})
+
+    def reload():
+        reloads.append(1)
+        app._inst_errors = ["bad.py 装载失败：SyntaxError"]
+        app.plugins = {}
+
+    app._reload_instruments = reload
+    src = tmp_path / "bad.py"
+    src.write_text("x = 1", encoding="utf-8")
+    msg = sg.App._plugin_import_web(app, str(src))
+    assert msg and "插件未装载" in msg
+    assert not (pdir / "bad.py").exists()
+    assert len(reloads) == 2
+
+
+def test_plugin_import_rejects_symlink(tmp_path, monkeypatch):
+    """同名位置是符号链接（含悬空）时拒绝导入：copyfile 会跟随链接写出
+    到插件目录外，删除端点又按目录边界拒绝（无清理入口）。"""
+    pdir = tmp_path / "plugins"
+    pdir.mkdir()
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    target = tmp_path / "outside_target.py"
+    link = pdir / "evil.py"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("本机无创建符号链接权限")
+    src = tmp_path / "evil.py"
+    src.write_text("x = 1", encoding="utf-8")
+    app = types.SimpleNamespace(_reload_instruments=lambda: None)
+    assert "链接" in sg.App._plugin_import_web(app, str(src))
+    assert not target.exists()          # 未写出到目录外
+
+
+def test_plugin_endpoints_dispatch():
+    """/plugins/import|delete 与 /pickdir kind=py 的 HTTP 派发：成功 200、
+    方法错误串 400；pickdir 成功响应只有 path（前端按 HTTP 码判断，无 ok
+    字段，锁住契约防回归）。"""
+    calls = []
+    app = types.SimpleNamespace(calls=queue.Queue())
+    app._plugin_import_web = lambda path: calls.append(("import", path))
+    app._pickplugin_web = lambda: {"path": "C:/tmp/x.py"}
+
+    def _del(pid):
+        if pid == "juno":
+            return "内置插件不可删除"
+        calls.append(("delete", pid))
+        return None
+
+    app._plugin_delete_web = _del
+    srv = web_remote.WebServer(("127.0.0.1", 0), app, None, lambda: 0,
+                               page="")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever,
+                     kwargs={"poll_interval": 0.2}, daemon=True).start()
+    threading.Thread(target=_drain, args=(app,), daemon=True).start()
+    try:
+        code, _b = _req("POST", port, "/plugins/import",
+                        {"path": "C:/tmp/x.py"})
+        assert code == 200 and calls == [("import", "C:/tmp/x.py")]
+        code, body = _req("POST", port, "/plugins/delete", {"id": "juno"})
+        assert code == 400 and "内置" in body["error"]
+        code, _b = _req("POST", port, "/plugins/delete", {"id": "gm"})
+        assert code == 200 and calls[-1] == ("delete", "gm")
+        code, body = _req("POST", port, "/pickdir", {"kind": "py"})
+        assert code == 200 and body == {"path": "C:/tmp/x.py"}
+    finally:
+        srv.shutdown()
+
+
+def test_plugin_import_and_delete(tmp_path, monkeypatch):
+    """导入/删除插件文件：.py 校验、同名不覆盖、删除按来源表只认外部
+    目录内文件。"""
+    pdir = tmp_path / "plugins"
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    reloads = []
+    files = {}
+    app = types.SimpleNamespace(_inst_errors=[], plugins={}, insts={})
+
+    def reload():
+        reloads.append(1)
+        # 模拟真装载器：文件在=该 id 装载成功；不在=注册表为空
+        if (pdir / "demo_synth.py").exists():
+            app.plugins = {"demo": object()}
+            app.insts["demo"] = object()
+            files["demo"] = str(pdir / "demo_synth.py")
+        else:
+            app.plugins, files["demo"] = {}, None
+            app.insts.pop("demo", None)
+
+    app._reload_instruments = reload
+    monkeypatch.setattr(sg.instruments, "file_of", lambda pid: files.get(pid))
+    src = tmp_path / "demo_synth.py"
+    src.write_text("x = 1", encoding="utf-8")
+    assert sg.App._plugin_import_web(app, str(src)) is None
+    assert (pdir / "demo_synth.py").read_text(encoding="utf-8") == "x = 1"
+    assert reloads == [1]
+    assert "同名" in sg.App._plugin_import_web(app, str(src))   # 不覆盖
+    txt = tmp_path / "note.txt"
+    txt.write_text("x", encoding="utf-8")
+    assert ".py" in sg.App._plugin_import_web(app, str(txt))
+    hid = tmp_path / "_hidden.py"
+    hid.write_text("x", encoding="utf-8")
+    assert "_" in sg.App._plugin_import_web(app, str(hid))
+    assert "未选择" in sg.App._plugin_import_web(app, "")
+    # 删除：文件表判定（目录外拒绝 / 文件缺失拒绝 / 目录内删除并重载）
+    outside = tmp_path / "outside.py"
+    outside.write_text("x", encoding="utf-8")
+    app.insts = {"juno": object(), "out": object(), "demo": object(),
+                 "nofile": object()}
+    filemap = {"out": str(outside),
+               "demo": str(pdir / "demo_synth.py")}
+    monkeypatch.setattr(sg.instruments, "file_of",
+                        lambda pid: filemap.get(str(pid)))
+    assert "未知乐器" in sg.App._plugin_delete_web(app, "ghost")
+    assert "拒绝删除" in sg.App._plugin_delete_web(app, "out")
+    assert outside.exists()
+    assert "文件未找到" in sg.App._plugin_delete_web(app, "nofile")
+    assert sg.App._plugin_delete_web(app, "demo") is None
+    assert not (pdir / "demo_synth.py").exists()
+    assert reloads == [1, 1]
+
+
+def test_plugin_import_never_replaces_existing(tmp_path, monkeypatch):
+    """导入绝不能顶替/挤走已装载插件：同 id 且文件名排序在前的副本会抢到
+    装载位、把原文件记成「重复」（旧实现只看新文件名，漏判后返回 200，
+    删除时删的也是副本）；同 configKey/slotKey 的新件把原插件挤掉同理。"""
+    pdir = tmp_path / "plugins"
+    pdir.mkdir()
+    shutil.copyfile(juno_p.__file__, pdir / "juno_ds88.py")
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    app = types.SimpleNamespace(_inst_errors=[], plugins={}, insts={})
+
+    def reload():
+        app.plugins, app._inst_errors = sg.instruments.load_plugins()
+
+    app._reload_instruments = reload
+    try:
+        reload()
+        assert list(app.plugins) == ["juno"]
+        orig = sg.instruments.file_of("juno")
+        # 1) 同 id、文件名排序在前（juno_copy < juno_ds88）：会赢装载位
+        dup = tmp_path / "juno_copy.py"
+        shutil.copyfile(juno_p.__file__, dup)
+        msg = sg.App._plugin_import_web(app, str(dup))
+        assert msg and "插件未装载" in msg
+        assert not (pdir / "juno_copy.py").exists()      # 已回滚
+        assert list(app.plugins) == ["juno"]
+        assert sg.instruments.file_of("juno") == orig    # 原文件复位
+        assert app._inst_errors == []
+        # 2) 新 id 但 configKey/slotKey 撞车且 order 在前：把原插件挤掉
+        clash = JUNO_ALT
+        cfile = tmp_path / "zzz_juno2.py"
+        cfile.write_text(clash, encoding="utf-8")
+        msg = sg.App._plugin_import_web(app, str(cfile))
+        assert msg and "插件未装载" in msg
+        assert not (pdir / "zzz_juno2.py").exists()
+        assert list(app.plugins) == ["juno"]
+        assert sg.instruments.file_of("juno") == orig
+    finally:
+        sg.instruments._FILES.clear()
+
+
+JUNO_ALT = pathlib.Path(juno_p.__file__).read_text(
+    encoding="utf-8").replace(
+        '"id": "juno"', '"id": "juno2"').replace(
+        '"order": 10', '"order": 0')
+
+
+def test_delete_reports_same_id_file_still_loaded(tmp_path, monkeypatch):
+    """同 id 两个文件（手工投放）时删掉胜者，落选文件顶上：必须如实报错，
+    不能让前端 toast「插件已删除」而卡片仍在。"""
+    pdir = tmp_path / "plugins"
+    pdir.mkdir()
+    shutil.copyfile(juno_p.__file__, pdir / "juno_ds88.py")
+    shutil.copyfile(juno_p.__file__, pdir / "aa_juno.py")
+    monkeypatch.setattr(sg.instruments, "user_dir", lambda: pdir)
+    app = types.SimpleNamespace(_inst_errors=[], plugins={}, insts={})
+
+    def reload():
+        app.plugins, app._inst_errors = sg.instruments.load_plugins()
+        app.insts = {pid: object() for pid in app.plugins}
+
+    app._reload_instruments = reload
+    try:
+        reload()
+        assert list(app.plugins) == ["juno"]        # aa_juno 排序在前
+        msg = sg.App._plugin_delete_web(app, "juno")
+        assert msg and "同名 id" in msg
+        assert not (pdir / "aa_juno.py").exists()   # 胜者已删
+        assert (pdir / "juno_ds88.py").exists()     # 落选者顶上
+        assert "juno" in app.insts
+    finally:
+        sg.instruments._FILES.clear()
+
+
+def test_config_alias_migration(monkeypatch):
+    """旧 ax 键一次性并入主键 ax09（别名=旧版界面最近写入，覆盖主键）
+    并删除别名、尝试落盘；无别名时不写盘（幂等）。"""
+    plugins = {"juno": juno_p.Instrument(), "ax": ax_p.Instrument()}
+    cfg = {"ax09": {"inHint": "AX-09", "dev": 0},
+           "ax": {"inHint": "USER-RECENT", "dev": 1},
+           "juno": {"inHint": "J"}}
+    saved = {}
+    monkeypatch.setattr(sg, "_save_config", lambda c: saved.update(c))
+    moved = sg._migrate_config_aliases(cfg, plugins)
+    assert moved == ["ax→ax09"]
+    assert cfg["ax09"] == {"inHint": "USER-RECENT", "dev": 1}
+    assert "ax" not in cfg
+    assert saved["ax09"]["inHint"] == "USER-RECENT"
+    saved.clear()
+    assert sg._migrate_config_aliases(cfg, plugins) == []
+    assert saved == {}
+
+
+def test_alias_migration_defensive(monkeypatch):
+    """迁移函数自身的二次防线：即使坏 manifest 绕过装载校验（类型坏/
+    保留段/自删别名），也绝不动或删用户配置。"""
+    class _P:
+        MANIFEST = {"configKey": "p",
+                    "configAliases": ("webRemote", "p", 7)}
+
+    cfg = {"webRemote": {"enabled": True}, "p": {"inHint": "X"}}
+    monkeypatch.setattr(sg, "_save_config",
+                        lambda c: (_ for _ in ()).throw(AssertionError("不应写盘")))
+    assert sg._migrate_config_aliases(cfg, {"p": _P()}) == []
+    assert cfg == {"webRemote": {"enabled": True}, "p": {"inHint": "X"}}
+
+
+def test_alias_set_migration_deterministic(monkeypatch):
+    """set/frozenset 别名无声明顺序：排序合并，避免多旧键同时存在时
+    最终值随进程哈希随机漂移。"""
+    class _P:
+        MANIFEST = {"configKey": "p",
+                    "configAliases": frozenset(("aaa", "zzz"))}
+
+    cfg = {"aaa": {"v": "A"}, "zzz": {"v": "Z"}}
+    monkeypatch.setattr(sg, "_save_config", lambda c: None)
+    assert sg._migrate_config_aliases(cfg, {"p": _P()}) == [
+        "aaa→p", "zzz→p"]
+    assert cfg["p"] == {"v": "Z"}      # 排序后者覆盖前者（稳定口径）
+    assert "aaa" not in cfg and "zzz" not in cfg
+
+
+def test_kbd_apply_web_persists_config_key():
+    """端口保存：按 insts 字典写入各插件 cfg，落盘键=插件 configKey
+    （ax09 而非历史误写键 ax）；旧扁平键兼容热同步窗口。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    saved = {}
+    fake = types.SimpleNamespace(
+        insts={"juno": juno_rt, "ax": ax_rt},
+        _persist_config=lambda **k: saved.update(k))
+    fake._apply_ports_kbd = lambda changed: None
+    assert sg.App._kbd_apply_web(fake, {"insts": {
+        "juno": {"in": "J1", "out": "J2", "inDev": 1, "outDev": 2},
+        "ax": {"in": "A1", "out": "A2", "inDev": 0, "outDev": 3}}}) is None
+    assert juno_rt.cfg["inHint"] == "J1" and juno_rt.cfg["dev"] == 2
+    assert juno_rt.cfg["outHint"] == "J2" and juno_rt.cfg["inDev"] == 1
+    assert ax_rt.cfg["outHint"] == "A2" and ax_rt.cfg["dev"] == 3
+    assert set(saved) == {"juno", "ax09"}
+    assert saved["ax09"]["outHint"] == "A2"
+    # 旧扁平键（junoIn/axOut…）兼容：热同步 webapp 时的过渡窗
+    saved.clear()
+    assert sg.App._kbd_apply_web(
+        fake, {"junoIn": "X", "axOut": "Y"}) is None
+    assert juno_rt.cfg["inHint"] == "X" and ax_rt.cfg["outHint"] == "Y"
+    assert set(saved) == {"juno", "ax09"}
+    # 热删后的陈旧客户端：带未知 id 的保存明确报错，不静默丢弃并回 200
+    assert sg.App._kbd_apply_web(
+        fake, {"insts": {"ghost": {}}}) == "未知乐器：ghost"
+
+
+def test_def_inst_rejects_non_string():
+    """载荷 inst 非字符串不得静默落到注册表首件（否则 /kbdtest 等会
+    操作错琴）；缺失/空串仍按旧客户端兼容取首件。"""
+    app = types.SimpleNamespace(insts={"juno": object(), "ax": object()})
+    f = web_remote._Handler._def_inst
+    assert f(None, app, {}) == "juno"
+    assert f(None, app, {"inst": ""}) == "juno"
+    assert f(None, app, {"inst": "ax"}) == "ax"
+    assert f(None, app, {"inst": 123}) == ""
+    assert f(None, app, {"inst": True}) == ""
+    assert f(None, types.SimpleNamespace(insts={}), {}) == ""
 
 
 def test_kbd_test_web_song_key(tmp_path, monkeypatch):
@@ -1032,18 +1467,20 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
             self.sent.append(slot)
 
     sw = _Sw()
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
+    juno_rt.slots = {72: {"pc": 63}}
+    juno_rt.switcher = sw
     fake = types.SimpleNamespace(
         by_key={"B/歌二": {"key": "B/歌二", "team": "B", "name": "歌二",
                            "path": str(b_cpr)}},
-        cur_song_path=str(a_cpr), slots={72: {"pc": 63}}, ax_slots={},
-        cur_point_id=None,
-        switcher=sw, ax_switcher=None, _kbd_song_key=lambda: None,
-        _load_lock=threading.Lock(),
-        jcfg=dict(kbd_auto.DEFAULT_JUNO),
-        axcfg=dict(kbd_auto.DEFAULT_AX))
+        insts={"juno": juno_rt, "ax": ax_rt},
+        cur_song_path=str(a_cpr), cur_point_id=None,
+        _kbd_song_key=lambda: None, _load_lock=threading.Lock())
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
     # 端口预检确定性：输出口恒在场
     monkeypatch.setattr(kbd_auto, "all_out_devices",
                         lambda: [(0, "JUNO-DS")])
@@ -1059,20 +1496,53 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
                                             song_key="B/歌二")
     assert "不在素材库" in sg.App._kbd_test_web(fake, "juno", 72,
                                                 song_key="X/无")
+    # 未知乐器：明确报错
+    assert "未知乐器" in sg.App._kbd_test_web(fake, "ghost", 72)
 
 
-def test_kbd_record_and_get_shape():
-    """D3/D4：录制会话启动/停止；/kbd GET 附 ports/portStatus/songs/
-    editSong/lastResult。"""
+def test_desc_slot_bad_plugin_falls_back():
+    """坏插件 describe 抛异常（热路径 /kbd 面板与录制轮询）：回落默认
+    文案并告警一次，不得让异常经 400 静默砖掉详情面板。"""
+    class _Boom(kbd_auto.InstrumentBase):
+        MANIFEST = {"id": "boom", "name": "Boom", "api": 1,
+                    "configKey": "boom", "slotKey": "boom",
+                    "defaults": {"inHint": "B", "outHint": "B"},
+                    "slots": {"from": 120, "to": 121}}
+
+        def describe(self, slot):
+            raise KeyError("msb")
+
+    fake = types.SimpleNamespace(q=_Q(), _desc_warned=set())
+    assert sg.App._desc_slot(fake, _Boom(), {"pc": 3}) == "PC #4"
+    assert sg.App._desc_slot(fake, _Boom(), None) == "未设置"
+    assert sg.App._desc_slot(fake, _Boom(), {"pc": 1}) == "PC #2"
+    assert len(fake.q._l) == 1 and "音色描述异常" in fake.q._l[0]
+
+
+def test_kbd_record_and_get_shape(monkeypatch):
+    """D3/D4：录制会话启动/停止；/kbd GET 附 defs/insts/ports/portStatus/
+    songs/editSong/lastResult；editSong.slots 按乐器 id 字典。"""
+    juno_rt, ax_rt = _rt(juno_p), _rt(ax_p)
     fake = types.SimpleNamespace(
-        jcfg=dict(kbd_auto.DEFAULT_JUNO), axcfg=dict(kbd_auto.DEFAULT_AX),
-        juno_shift=0, ax_shift=0, cur_song_path=None, by_key={}, songs=[],
-        slots={}, ax_slots={}, _kb_last="待机", _kbd_cap=None,
+        insts={"juno": juno_rt, "ax": ax_rt},
+        plugins={"juno": juno_rt.plugin, "ax": ax_rt.plugin},
+        _inst_errors=[], cur_song_path=None, by_key={}, songs=[],
+        _kb_last="待机", _kbd_cap=None,
         cur_point_id=None, _lib_view=lambda: [])
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
-    fake.jcfg["inHint"] = "不存在的测试口XYZ"   # 确定性：端口必不在场
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
+    fake._load_inst_slots = lambda p, pt=None: {"juno": {}, "ax": {}}
+    fake._inst_defs = lambda: [
+        {"id": "juno", "name": "JUNO DS-88", "ports": {"in": True,
+                                                       "out": True},
+         "slots": [72, 81], "shift": None, "preload": 18},
+        {"id": "ax", "name": "AX-09 Lucina", "ports": {"in": True,
+                                                       "out": True},
+         "slots": [84, 89], "shift": None, "preload": 19}]
+    juno_rt.cfg["inHint"] = "不存在的测试口XYZ"   # 确定性：端口必不在场
     fake._kbd_song_key = lambda: None
     # 启动（端口不存在→报错）；停止（无会话→幂等）
     err = sg.App._kbd_record_web(fake, "juno")
@@ -1088,20 +1558,32 @@ def test_kbd_record_and_get_shape():
     assert poll["active"] and poll["slot"]["desc"] == "USER:0506"
     # GET shape（pick_hit/device_entries 为纯函数，端口枚举在本机跑）
     out = sg.App._kbd_get_web(fake)
-    for k in ("ports", "portStatus", "songs", "editSong", "lastResult",
-              "songKey"):
+    for k in ("defs", "insts", "ports", "portStatus", "songs", "editSong",
+              "lastResult", "songKey"):
         assert k in out, k
     assert set(out["ports"]) == {"in", "out"}
-    assert set(out["portStatus"]) == {"junoIn", "junoOut", "axIn", "axOut"}
+    assert set(out["portStatus"]) == {"juno", "ax"}
+    assert set(out["portStatus"]["juno"]) == {"in", "out"}
+    assert set(out["insts"]["juno"]) == {"in", "out", "inDev", "outDev",
+                                         "shift", "count"}
     # pt: 间接 key 且无定位点定义（本桩无 points）：空壳编辑面不装载；
     # 真实 App 的 pt key 经 _kbd_edit_target 解析到点粒度段
     fake.by_key = {"A/歌一": {"name": "歌一", "path": "/p/a.cpr",
                               "team": "A", "key": "A/歌一"}}
+    # 详情视图不得碰端口枚举（winmm/BLE 在 Tk 线程最坏 1s，之前让编排页
+    # 1.5s 轮询每 3s 陪跑一次=选曲 1~2s 的主要来源）
+    def _no_ports():
+        raise AssertionError("详情视图不应枚举端口")
+    monkeypatch.setattr(sg.kbd_auto, "all_in_devices", _no_ports)
+    monkeypatch.setattr(sg.kbd_auto, "all_out_devices", _no_ports)
     out = sg.App._kbd_get_web(fake, song_key="pt:A#1")
-    assert out["editSong"] == {"key": None, "loading": False,
-                               "slots": {}, "axSlots": {}}
+    assert out["editSong"] == {"key": None, "loading": False, "slots": {}}
     out = sg.App._kbd_get_web(fake, song_key="A/歌一")
     assert out["editSong"]["key"] == "A/歌一" and out["editSong"]["loading"]
+    # 详情视图瘦身：不查端口快照/曲目清单（编排页 1.5s 轮询不再每 3s
+    # 陪跑一次 winmm/BLE 枚举，那是选曲 1~2s 冷峰的主要来源）
+    assert "ports" not in out and "portStatus" not in out
+    assert "songs" not in out
 
 
 def test_snapshot_vj_block():
@@ -1254,11 +1736,11 @@ def test_state_snapshot_daw_alive():
 
 
 def test_panic_quiet_msgs_covers_all_channels():
-    """全停静音序列：JUNO 覆盖 patchCh/perfCh 双通道、AX 走 ch；每通道
-    CC123→CC64=0→CC120；通道字节 0 基。"""
+    """全停静音序列（插件提供）：JUNO 覆盖 patchCh/perfCh 双通道、AX 走
+    ch；每通道 CC123→CC64=0→CC120；通道字节 0 基。"""
     juno = {"patchCh": 1, "perfCh": 16, "ch": 1}
     ax = {"ch": 5}
-    out = sg.panic_quiet_msgs(juno, ax)
+    out = juno_p.Instrument().panic_msgs(juno)         + ax_p.Instrument().panic_msgs(ax)
     short = [m for k, m, _g in out if k == "short"]
     # JUNO 双通道 + AX 单通道，各 3 条
     assert len(out) == 9 and len(short) == 9
@@ -1506,6 +1988,16 @@ def test_settings_partial_payload_no_wipe(monkeypatch):
     assert calls == ["web"]
 
 
+def test_score_payload_reserved_from_runtime(monkeypatch):
+    """设置页载荷带启动音符撞号集（前端标红与后端校验同源）。"""
+    monkeypatch.setattr(sg, "_load_config", lambda: {"scoreServer": {}})
+    ss = types.SimpleNamespace(note=50, bars=2, last=None,
+                               reserved={48, 49} | set(range(72, 82)))
+    out = sg._score_payload(types.SimpleNamespace(score_server=ss))
+    assert out["note"] == 50 and 50 not in out["reserved"]
+    assert 72 in out["reserved"] and 84 not in out["reserved"]
+
+
 def test_settings_score_roundtrip(monkeypatch):
     """谱面服务器设置往返：非法地址/撞翻谱音符就地拒绝（不落盘不热应用）；
     合法载荷整段落盘并触发热应用；缺席键不动已存段。"""
@@ -1522,6 +2014,9 @@ def test_settings_score_roundtrip(monkeypatch):
         ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
         pl_keys=[], web_cfg=dict(web_remote.DEFAULT_WEB_REMOTE),
         _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
+        # 保留集=翻谱口消费者（翻页命令 + 设备槽位 72-81）
+        score_server=types.SimpleNamespace(
+            reserved={48, 49} | set(range(72, 82))),
         _apply_ports=lambda: calls.append("ports"),
         _apply_web=lambda: calls.append("web"),
         _apply_score=lambda: calls.append("score"),
@@ -1570,6 +2065,9 @@ def test_rejected_score_save_leaves_web_cfg_untouched(monkeypatch):
         ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
         pl_keys=[], web_cfg=dict(before),
         _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
+        # 保留集=翻谱口消费者（翻页命令 + 设备槽位 72-81）
+        score_server=types.SimpleNamespace(
+            reserved={48, 49} | set(range(72, 82))),
         _apply_ports=lambda: calls.append("ports"),
         _apply_web=lambda: calls.append("web"),
         _apply_score=lambda: calls.append("score"),
