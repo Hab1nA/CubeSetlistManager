@@ -1006,6 +1006,8 @@ def test_kbd_web_song_slots_and_validation(tmp_path):
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
     fake._kbd_song_cache = {"B/歌二": {"juno": {}, "ax": {}}}
     # 未装载目标曲也能保存（song_key 定向）
     assert sg.App._slots_save_web(
@@ -1077,6 +1079,8 @@ def test_reload_instruments_preserves_state(monkeypatch):
     monkeypatch.setattr(sg.instruments, "load_plugins",
                         lambda: ({"juno": juno_p.Instrument(),
                                   "demo": _DemoPlugin()}, ["warn"]))
+    # mock 装载同步清快照表：防其它测试真实装载的残留快照改判这里的桩
+    monkeypatch.setattr(sg.instruments, "_MANS", {})
     monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _NewSw)
     monkeypatch.setattr(sg, "_load_config",
                         lambda: {"demo": {"inHint": "D2"}})
@@ -1115,6 +1119,7 @@ def test_reload_persists_import_order(monkeypatch):
     monkeypatch.setattr(sg.instruments, "load_plugins",
                         lambda: ({"juno": juno_p.Instrument(),
                                   "ax": ax_p.Instrument()}, []))
+    monkeypatch.setattr(sg.instruments, "_MANS", {})   # 同上：mock 装载
     monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _Sw)
     monkeypatch.setattr(sg, "_load_config", lambda: {})
     assert sg.App._reload_instruments(app) is None
@@ -1145,6 +1150,7 @@ def test_reload_instruments_loads_new_plugin_slots(tmp_path, monkeypatch):
         cur_song_path=str(cpr), cur_point_id=None)
     monkeypatch.setattr(sg.instruments, "load_plugins",
                         lambda: ({"demo": _DemoPlugin()}, []))
+    monkeypatch.setattr(sg.instruments, "_MANS", {})   # 同上：mock 装载
     monkeypatch.setattr(sg.kbd_auto, "ToneSwitcher", _Sw)
     monkeypatch.setattr(sg, "_load_config", lambda: {})
     assert sg.App._reload_instruments(app) is None
@@ -1473,6 +1479,8 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
     # 端口预检确定性：输出口恒在场
     monkeypatch.setattr(kbd_auto, "all_out_devices",
                         lambda: [(0, "JUNO-DS")])
@@ -1492,6 +1500,25 @@ def test_kbd_test_web_song_key(tmp_path, monkeypatch):
     assert "未知乐器" in sg.App._kbd_test_web(fake, "ghost", 72)
 
 
+def test_desc_slot_bad_plugin_falls_back():
+    """坏插件 describe 抛异常（热路径 /kbd 面板与录制轮询）：回落默认
+    文案并告警一次，不得让异常经 400 静默砖掉详情面板。"""
+    class _Boom(kbd_auto.InstrumentBase):
+        MANIFEST = {"id": "boom", "name": "Boom", "api": 1,
+                    "configKey": "boom", "slotKey": "boom",
+                    "defaults": {"inHint": "B", "outHint": "B"},
+                    "slots": {"from": 120, "to": 121}}
+
+        def describe(self, slot):
+            raise KeyError("msb")
+
+    fake = types.SimpleNamespace(q=_Q(), _desc_warned=set())
+    assert sg.App._desc_slot(fake, _Boom(), {"pc": 3}) == "PC #4"
+    assert sg.App._desc_slot(fake, _Boom(), None) == "未设置"
+    assert sg.App._desc_slot(fake, _Boom(), {"pc": 1}) == "PC #2"
+    assert len(fake.q._l) == 1 and "音色描述异常" in fake.q._l[0]
+
+
 def test_kbd_record_and_get_shape(monkeypatch):
     """D3/D4：录制会话启动/停止；/kbd GET 附 defs/insts/ports/portStatus/
     songs/editSong/lastResult；editSong.slots 按乐器 id 字典。"""
@@ -1505,6 +1532,8 @@ def test_kbd_record_and_get_shape(monkeypatch):
     fake._kbd_edit_target = (
         lambda k: (fake.by_key[k]["path"], None, fake.by_key[k]["name"])
         if k in fake.by_key else None)
+    fake._desc_slot = (
+        lambda plugin, slot: sg.App._desc_slot(fake, plugin, slot))
     fake._load_inst_slots = lambda p, pt=None: {"juno": {}, "ax": {}}
     fake._inst_defs = lambda: [
         {"id": "juno", "name": "JUNO DS-88", "ports": {"in": True,

@@ -199,6 +199,41 @@ def test_systemexit_and_manifest_errors_isolated(tmp_path, monkeypatch):
         assert f in joined, (f, errors)
 
 
+def test_manifest_second_access_isolated(tmp_path, monkeypatch):
+    """装载校验只保护第一次属性访问：property 第二次起抛异常/变形不得
+    再触发——排序/去重/路由/渲染一律读装载期冻结快照（曾可经此炸穿
+    启动与导入回滚、连带清空文件表）。"""
+    monkeypatch.setattr(instruments, "user_dir", lambda: tmp_path)
+    (tmp_path / "trap.py").write_text(
+        "# -*- coding: utf-8 -*-\n"
+        "import kbd_auto\n"
+        "MANIFEST = {'id': 'trap', 'name': 'Trap', 'api': 1,\n"
+        "            'configKey': 'trap', 'slotKey': 'trap',\n"
+        "            'defaults': dict(inHint='T', outHint='T'),\n"
+        "            'slots': {'from': 120, 'to': 121}}\n"
+        "class Instrument(kbd_auto.InstrumentBase):\n"
+        "    _n = 0\n"
+        "    @property\n"
+        "    def MANIFEST(self):          # 首答合法过校验，此后全炸\n"
+        "        type(self)._n += 1\n"
+        "        if type(self)._n > 1:\n"
+        "            raise RuntimeError('second access boom')\n"
+        "        return MANIFEST\n"
+        "    def switch_msgs(self, slot, cfg):\n"
+        "        return []\n"
+        "    def shift_msgs(self, total, cfg):\n"
+        "        return []\n", encoding="utf-8")
+    plugins, errors = instruments.load_plugins()
+    assert list(plugins) == ["trap"] and errors == []
+    assert instruments.manifest_of("trap", plugins["trap"])["name"] == "Trap"
+    assert plugins["trap"]._n == 1          # 装载期校验后零再访问：快照挡下
+    routes, rerrs = instruments.build_routes(plugins)
+    assert rerrs == [] and routes["slot_note"] == {120: "trap", 121: "trap"}
+    defs = instruments.public_defs(plugins)
+    assert defs[0]["id"] == "trap" and defs[0]["name"] == "Trap"
+    assert instruments.file_of("trap").endswith("trap.py")   # 文件表完好
+
+
 def test_order_by_import_appends_and_prunes():
     """界面顺序=持久化的导入序列：已记录的先行，未记录/新导入的补末尾，
     失效 id 自动修剪；非法项忽略。"""

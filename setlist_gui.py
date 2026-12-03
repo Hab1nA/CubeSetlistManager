@@ -177,8 +177,10 @@ def _migrate_config_aliases(cfg, plugins):
     保存的最近值，覆盖主键后删除别名并尝试落盘（幂等——落盘失败时内存
     已合并，下次启动重跑同一合并结果）。返回迁移过的 configKey 列表。"""
     moved = []
-    for plugin in plugins.values():
-        m = plugin.MANIFEST
+    for pid, plugin in plugins.items():
+        m = instruments.manifest_of(pid, plugin)
+        if m is None:
+            continue    # 坏插件：绝不据此动用户配置
         aliases = m.get("configAliases") or ()
         # 删除式迁移的二次防线：装载期已校验，这里再挡坏形状/保留段/
         # 自删，任何一条不合法就跳过该别名（绝不动用户配置）
@@ -610,8 +612,11 @@ class App:
         self._alias_moved = _migrate_config_aliases(cfg, self.plugins)
         self.insts = {}
         for pid, plugin in self.plugins.items():
+            m = instruments.manifest_of(pid, plugin)
+            if m is None:
+                continue
             self.insts[pid] = kbd_auto.InstRuntime(
-                plugin, _inst_cfg(cfg, plugin.MANIFEST))
+                plugin, _inst_cfg(cfg, m), manifest=m)
         # 跨线程队列先于踩钉监听器创建：构造期就拉起设备桥（钩子须在 MIDI
         # 口打开前装），桥线程踩踏后立即入队——晚了就是 AttributeError 丢动作
         self.q = queue.Queue()          # 日志/事件
@@ -2822,6 +2827,26 @@ class App:
         """前端渲染契约（乐器插件声明 → JSON 安全形状）。"""
         return instruments.public_defs(self.plugins)
 
+    def _desc_slot(self, plugin, slot):
+        """热路径（/kbd 面板、录制轮询）的 describe 护栏：坏插件抛异常
+        不得砖面板（异常经 _run_on_app 变 400，前端静默卡「装载中」）。
+        回落 InstrumentBase 同款默认文案；每件告警一次。"""
+        try:
+            return plugin.describe(slot)
+        except Exception as e:
+            warned = getattr(self, "_desc_warned", None)
+            if warned is None:
+                warned = self._desc_warned = set()
+            key = type(plugin).__name__
+            if key not in warned:
+                warned.add(key)
+                self.q.put("音色描述异常（该乐器将显示默认文案）：%s: %s"
+                           % (type(e).__name__, e))
+            if not slot:
+                return "未设置"
+            pc = slot.get("pc", 0) if isinstance(slot, dict) else 0
+            return "PC #%d" % (pc + 1) if isinstance(pc, int) else "未设置"
+
     def _kbd_get_web(self, song_key=None):
         """/kbd 数据面：乐器清单（前端渲染契约）+ live 态（移调/计数）+
         槽位人话描述 + 最近一次切换结果。无 song_key 时另附端口候选/命中态
@@ -2882,14 +2907,14 @@ class App:
                     for pid, rt in self.insts.items()}
                 self._kbd_ports_snap = (now, out["ports"], out["portStatus"])
 
-        def with_desc(slots, fn):
-            return {str(n): dict(v, desc=fn(v))
+        def with_desc(slots, plugin):
+            return {str(n): dict(v, desc=self._desc_slot(plugin, v))
                     for n, v in (slots or {}).items()}
 
         def edit_song(key, name, loading, mapping):
             return {"key": key, "name": name, "loading": loading,
                     "slots": {pid: with_desc((mapping or {}).get(pid),
-                                             self.insts[pid].plugin.describe)
+                                             self.insts[pid].plugin)
                               for pid in self.insts}}
 
         if song_key and song_key != loaded:
@@ -2920,8 +2945,11 @@ class App:
                 gen = self._kbd_cache_gen[song_key]
 
                 def run():
-                    mapping = self._load_inst_slots(path, ptid)
-                    inflight.discard(song_key)
+                    try:
+                        mapping = self._load_inst_slots(path, ptid)
+                    finally:
+                        inflight.discard(song_key)   # 抛异常也必须出队：
+                        # 滞留即永久 loading（后续请求见在途不起装载）
                     try:
                         if self._kbd_cache_gen.get(song_key) != gen:
                             return    # IO 期间已保存失效：不回写旧数据
@@ -2983,7 +3011,7 @@ class App:
         slot = cap["cap"].slot
         rt = self.insts.get(cap["inst"])
         if slot is not None and rt is not None:   # 附人话描述：弹层直读琴显编号
-            slot = dict(slot, desc=rt.plugin.describe(slot))
+            slot = dict(slot, desc=self._desc_slot(rt.plugin, slot))
         return {"active": not cap["closed"], "inst": cap["inst"],
                 "slot": slot}
 
@@ -3038,10 +3066,15 @@ class App:
         plugins, self._inst_order = instruments.order_by_import(
             plugins, getattr(self, "_inst_order", []))
         cfg = _load_config()
+        # 热导入插件声明的遗留别名键立即并入主键（否则值要等下次重启）；
+        # 幂等，与启动期同一迁移函数
+        _migrate_config_aliases(cfg, plugins)
         old = self.insts
         insts = {}
         for pid, plugin in plugins.items():
-            m = plugin.MANIFEST
+            m = instruments.manifest_of(pid, plugin)
+            if m is None:
+                continue
             prev = old.get(pid)
             if prev is not None:
                 icfg = prev.cfg
@@ -3050,7 +3083,7 @@ class App:
                 icfg["dev"] = kbd_auto.norm_dev(icfg.get("dev"))
             else:
                 icfg = _inst_cfg(cfg, m)
-            rt = kbd_auto.InstRuntime(plugin, icfg)
+            rt = kbd_auto.InstRuntime(plugin, icfg, manifest=m)
             if prev is not None:
                 rt.slots = prev.slots
                 rt.shift = prev.shift
@@ -3091,9 +3124,10 @@ class App:
         self._kbd_ports_snap = None
         self._kbd_song_cache = None
         self._kb_warned, self._pre_warned = set(), set()
+        self._desc_warned = set()
         self.q.put("乐器插件已重新装载：%d 件%s"
                    % (len(insts),
-                      "，%d 条错误见设置页" % len(self._inst_errors)
+                      "，%d 条错误见乐器页" % len(self._inst_errors)
                       if self._inst_errors else ""))
         return None
 
@@ -3139,7 +3173,9 @@ class App:
         moved = [pid for pid, v in before.items()
                  if pid in after and after[pid] != v]
         lost = set(before) - set(after)
-        bad = [e for e in self._inst_errors if dst.name in e]
+        bad = [e for e in self._inst_errors
+               if e.startswith(dst.name + "：")]   # 文件名精确对齐：子串
+        # 匹配会把 my_demo.py 的报错算进 demo.py（张冠李戴）
         if not loaded or moved or lost:
             try:
                 dst.unlink()

@@ -1772,7 +1772,7 @@ function fallbackCopy(txt, msg) {
   ta.remove();
 }
 
-// ================= 四页表单（踩钉/键盘/VJ/设置）=================
+// ================= 四页表单（控制/乐器/视频/设置）=================
 const $v = id => $(id).value;
 
 // ---- 踩钉（六项绑定表 + 学习/清除 + 设备枚举 + 页面静音）----
@@ -2083,7 +2083,7 @@ $("#pd-reload").addEventListener("click", () => {
   refreshPedalDevices();
 });
 
-// ---- 键盘自动化（键盘页=全局端口/移调只读；曲目映射在编排页详情面板）----
+// ---- 键盘自动化（乐器页=全局端口/移调只读；曲目映射在编排页详情面板）----
 let kbData = null, kbPortsInit = false;
 let recTimer = null;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A",
@@ -2657,13 +2657,15 @@ function buildInstSlotGrids(defs) {
 // 映射装载中自拉：旧路只靠 1.5s 页轮询兜底（首答 loading 后的收尾
 // setTimeout 在提前 return 之后=死代码），用户实测每选一首等 1~2s。
 // 90ms 起步快速收口，1.5s 后放慢到 400ms，8s 放弃交给页轮询。
+// 放弃置 -1 哨兵：页轮询每拍重进 loading 分支不得重置基准——
+// 否则 8s 放弃形同虚设，90ms 自拉永续打向主线程；换曲/换点归零重启。
 let dtRetryTimer = 0, dtLoadingSince = 0;
 function scheduleDtRetry() {
   clearTimeout(dtRetryTimer);
   if (!pageOn("setlist")) return;
   if (!dtLoadingSince) dtLoadingSince = Date.now();
   const waited = Date.now() - dtLoadingSince;
-  if (waited > 8000) { dtLoadingSince = 0; return; }
+  if (waited > 8000) { dtLoadingSince = -1; return; }
   dtRetryTimer = setTimeout(() => {
     if (pageOn("setlist")) refreshKbdDetail();
   }, waited < 1500 ? 90 : 400);

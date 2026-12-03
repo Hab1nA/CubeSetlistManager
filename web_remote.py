@@ -131,12 +131,15 @@ def parse_silence_ms(v, default=50):
 def valid_push_ip(ip):
     """推送目标只认点分 IPv4 的私网段（热点网段=RFC1918）与环回（本机自测
     假翻谱设备用）；Tailscale 的 100.64/10 CGNAT 段视同私网（能进 tailnet
-    的都过网关认证，且普通场馆/酒店局域网不会给同网设备分配该段）；公网与
+    的都过网关认证；个别运营商网关也可能把该段下发给局域网设备，风险面
+    与误接 RFC1918 共享 Wi-Fi 同类，且有开关+限流兜底）；公网与
     链路本地（169.254，含云元数据地址）一律拒发。"""
     parts = str(ip or "").split(".")
     if len(parts) != 4:
         return False
-    try:
+    if not all(p.isdigit() for p in parts):   # 拒前导零/符号：int("010")
+        return False                          # 放行但 getaddrinfo 按八进制
+    try:                                      # 解析 8.0.0.1，判定≠实际目标
         o = [int(p) for p in parts]
     except ValueError:
         return False

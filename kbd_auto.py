@@ -108,9 +108,14 @@ class InstrumentBase:
 class InstRuntime:
     """单台乐器的运行时状态：插件 + 配置 + 已装载槽位 + 移调记账 + 收发器。"""
 
-    def __init__(self, plugin, cfg):
+    def __init__(self, plugin, cfg, manifest=None):
+        # manifest=装载期冻结快照（instruments._freeze）：运行期读插件
+        # MANIFEST 属性可再触发插件代码（property 等不受装载校验保护）；
+        # 缺省回落属性读取仅供测试直接构造（宿主路径一律传快照）
         self.plugin = plugin
-        self.id = plugin.MANIFEST["id"]
+        self._manifest = manifest if manifest is not None \
+            else plugin.MANIFEST
+        self.id = self._manifest["id"]
         self.cfg = cfg
         self.slots = {}            # 音符(int) → {"msb","lsb","pc"}
         self.shift = 0             # 全局移调累计值（半音）=上次发出的绝对值
@@ -120,7 +125,7 @@ class InstRuntime:
 
     @property
     def manifest(self):
-        return self.plugin.MANIFEST
+        return self._manifest
 
     @property
     def name(self):
@@ -611,7 +616,12 @@ class ToneSwitcher:
             self.epoch += 1
             self._q.put(None)      # 哨兵
         if wait and self._t.is_alive() and self._t is not threading.current_thread():
-            self._t.join(timeout=2.5)
+            # 在途上限≈4s（SysEx 等 DONE 2s + 消息 gap + open_out IO 超时），
+            # 低于它只是收窄并发窗而非保证收尾
+            self._t.join(timeout=4.0)
+            if self._t.is_alive():
+                self._log("旧音色发送线程 4s 未收尾，放行重建（在途消息"
+                          "可能与新线程并发写输出口）")
 
     def submit(self, slot, why=""):
         if slot:
@@ -788,7 +798,8 @@ class SlotCapture:
 
 
 if __name__ == "__main__":
-    # 离线自检：通用机制（端口消歧/裁剪/存储往返；乐器协议见各插件自检）
+    # 离线自检：通用机制（端口消歧/裁剪/存储往返；乐器协议字节断言见
+    # tests/test_bridge.py 的 JUNO/AX 插件用例）
     assert note_name(69) == "A3" and note_name(72) == "C4"
     assert note_name(60) == "C3" and note_name(84) == "C5"
     assert note_name(48) == "C2" and note_name(51) == "D#2"

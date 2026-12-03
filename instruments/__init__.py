@@ -49,19 +49,41 @@ _SHIFT_STEPS = frozenset((-12, -1, 1, 12))
 CARD_ROWS = 4
 
 
-def _check_manifest(m):
+def _freeze(m):
+    """MANIFEST 深拷贝快照：按类型白名单逐层重建全新容器。插件对象可
+    传入带执行钩子的子类（property/dict 子类覆写），装载校验只保护
+    第一次访问——后续排序/路由/渲染必须读快照，不再触发插件代码。
+    非白名单类型一律拒（拒绝即拒载该插件）。"""
+    if isinstance(m, dict):
+        return {k: _freeze(v) for k, v in m.items()}
+    if isinstance(m, (list, tuple)):
+        return [_freeze(v) for v in m]
+    if isinstance(m, (set, frozenset)):
+        return sorted(m)
+    if m is None or isinstance(m, (str, int, float, bool)):
+        return m
+    raise ValueError("MANIFEST 含非数据类型 %s" % type(m).__name__)
+
+
+def _check_manifest(m, _reserved=_RESERVED_CONFIG, _api=PLUGIN_API,
+                    _id_re=_ID_RE):
     """插件声明校验（信任边界：手写文件，坏形状必须挡在装载期）。
     覆盖运行期契约：缺 inHint/outHint、ports 非 dict、legacyNotes 不可
-    迭代、步进越界等都会在首帧 /kbd 或槽位装载时炸掉整个乐器面。"""
+    迭代、步进越界等都会在首帧 /kbd 或槽位装载时炸掉整个乐器面。
+    判定常量取默认参数的 import 期冻结副本：插件 exec 可重绑模块属性
+    毒化判定（如 _RESERVED_CONFIG 置空解除保留段防线），默认参数不受
+    模块属性重绑影响。"""
     if not isinstance(m, dict):
         raise ValueError("缺 MANIFEST dict")
     pid = m.get("id")
-    if not isinstance(pid, str) or not _ID_RE.match(pid):
+    if not isinstance(pid, str) or not _id_re.match(pid):
         raise ValueError("id 须为小写字母开头的 1-16 位 [a-z0-9_]")
-    if m.get("api") != PLUGIN_API:
-        raise ValueError("api 版本不符（本程序支持 %d）" % PLUGIN_API)
+    if m.get("api") != _api:
+        raise ValueError("api 版本不符（本程序支持 %d）" % _api)
     if not isinstance(m.get("name"), str) or not m["name"].strip():
         raise ValueError("name 缺失")
+    if len(m["name"]) > 32:
+        raise ValueError("name 须为 1-32 字（防长名顶破乐器页布局）")
     order = m.get("order", 100)
     if not isinstance(order, int) or isinstance(order, bool) \
             or not 0 <= order <= 999:
@@ -69,7 +91,7 @@ def _check_manifest(m):
     for k in ("configKey", "slotKey"):
         if not isinstance(m.get(k), str) or not m[k].strip():
             raise ValueError("%s 缺失" % k)
-    if m["configKey"] in _RESERVED_CONFIG:
+    if m["configKey"] in _reserved:
         raise ValueError("configKey %s 是程序保留段" % m["configKey"])
     if m["slotKey"] in _RESERVED_SLOT:
         raise ValueError("slotKey %s 是槽位文件保留键" % m["slotKey"])
@@ -83,7 +105,7 @@ def _check_manifest(m):
         for a in aliases:
             if not isinstance(a, str) or not a.strip():
                 raise ValueError("configAliases 项须为非空字符串")
-            if a in _RESERVED_CONFIG:
+            if a in _reserved:
                 raise ValueError("configAliases 占用保留段 %s" % a)
             if a == m["configKey"]:
                 raise ValueError("configAliases 不得等于 configKey")
@@ -178,9 +200,16 @@ def _load_one(src, mod, errors):
     try:
         m = getattr(inst, "MANIFEST", None)
         _check_manifest(m)
+        # 声明 shift 却未覆写 shift_msgs：移调卡可点、记账会推进，琴上
+        # 零消息——静默漂移，必须在装载期挡下
+        if m.get("shift") is not None and \
+                type(inst).shift_msgs is kbd_auto.InstrumentBase.shift_msgs:
+            raise ValueError("声明 shift 但 Instrument 未覆写 shift_msgs")
         for attr in ("switch_msgs_for", "describe", "shift_msgs"):
             if not callable(getattr(inst, attr, None)):
                 raise ValueError("Instrument 缺 %s 方法" % attr)
+        snap = _freeze(m)          # 后续一律读快照：二次属性访问不再
+                                   # 触发插件代码（见 _freeze）
     except ValueError as e:
         errors.append("%s：%s" % (src, e))
         return None
@@ -188,17 +217,35 @@ def _load_one(src, mod, errors):
         errors.append("%s：装载声明异常（%s: %s）"
                       % (src, type(e).__name__, e))
         return None
-    return inst
+    return inst, snap
 
 
-# 插件文件表（id → 绝对路径）：不写实例属性——合规的 frozen dataclass 或
-# __slots__ Instrument 赋值会抛异常，不能拖垮装载。
+# 插件文件表（id → 绝对路径）与 MANIFEST 快照表（id → 冻结 dict）：
+# 不写实例属性——合规的 frozen dataclass 或 __slots__ Instrument 赋值会抛
+# 异常，不能拖垮装载。装载全程构建局部新表、末尾一次性重绑（原子替换，
+# 不留 clear 后的空表窗口——HTTP 线程的 /instruments、删除端点随时在读）。
 _FILES = {}
+_MANS = {}
 
 
 def file_of(pid):
     """插件文件路径（未知 id → None）。"""
     return _FILES.get(str(pid))
+
+
+def manifest_of(pid, p):
+    """运行期 MANIFEST 读取唯一安全口：快照表命中直接返回；未命中
+    （绕过 load_plugins 直接构造的测试/宿主）现读现冻结，异常返回
+    None（调用方记错跳过，不得炸面板/启动）。兜底只保证「不再触发
+    插件代码」，不重复信任校验——坏插件在装载期已被拒，快照表之外
+    只有宿主自造的可信对象。"""
+    m = _MANS.get(str(pid))
+    if m is not None:
+        return m
+    try:
+        return _freeze(getattr(p, "MANIFEST", None))
+    except (Exception, SystemExit):
+        return None
 
 
 def load_plugins():
@@ -207,7 +254,7 @@ def load_plugins():
     撞号优先级与「未记录导入顺序」时的兜底排序，与文件名无关。界面顺序
     由 order_by_import 按持久化的用户导入序列重排。"""
     plugins, errors = {}, []
-    _FILES.clear()
+    new_files, new_mans = {}, {}
     d = user_dir()
     loaded = []
     if d.is_dir():
@@ -225,35 +272,43 @@ def load_plugins():
                 errors.append("%s 装载失败：%s: %s"
                               % (fp.name, type(e).__name__, e))
                 continue
-            inst = _load_one(fp.name, mod, errors)
-            if inst is not None:
-                loaded.append((fp, inst))
-    loaded.sort(key=lambda fi: (fi[1].MANIFEST.get("order", 100),
-                                fi[1].MANIFEST["id"]))
-    for fp, inst in loaded:
-        pid = inst.MANIFEST["id"]
+            one = _load_one(fp.name, mod, errors)
+            if one is not None:
+                loaded.append((fp,) + one)
+    loaded.sort(key=lambda fis: (fis[2].get("order", 100), fis[2]["id"]))
+    for fp, inst, snap in loaded:
+        pid = snap["id"]
         if pid in plugins:
             errors.append("%s：id %s 与已装载插件重复，已跳过"
                           % (fp.name, pid))
             continue
-        m = inst.MANIFEST
         # 配置键命名空间跨插件唯一：configKey/别名/slotKey 任一撞键都会让
         # 保存或别名迁移互相覆盖（configKey 字典折叠只落最后一个；slotKey
         # 覆盖对方槽位段；别名迁移会把对方段删掉）
-        mine = {m["configKey"]} | set(m.get("configAliases") or ())
+        mine = {snap["configKey"]} | set(snap.get("configAliases") or ())
         clash = None
-        for q in plugins.values():
-            qm = q.MANIFEST
-            qkeys = {qm["configKey"]} | set(qm.get("configAliases") or ())
-            if mine & qkeys or qm["slotKey"] == m["slotKey"]:
-                clash = q
+        for q_pid, q_snap in new_mans.items():
+            qkeys = {q_snap["configKey"]} | set(
+                q_snap.get("configAliases") or ())
+            if mine & qkeys or q_snap["slotKey"] == snap["slotKey"]:
+                clash = q_pid
                 break
         if clash is not None:
             errors.append("%s：configKey/slotKey 与插件 %s 冲突，已跳过"
-                          % (fp.name, clash.MANIFEST["id"]))
+                          % (fp.name, clash))
             continue
         plugins[pid] = inst
-        _FILES[pid] = str(fp.resolve())
+        new_files[pid] = str(fp.resolve())
+        new_mans[pid] = snap
+    global _FILES, _MANS
+    _FILES, _MANS = new_files, new_mans
+    # 摘除本轮未命中的插件模块：删除/改名后 sys.modules 条目不再复用
+    #（模块与代码对象随导入删除循环累积驻留）
+    for name in [n for n in sys.modules
+                 if n.startswith("cube_plugin_")
+                 and n[len("cube_plugin_"):] not in
+                 {pathlib.Path(v).stem for v in new_files.values()}]:
+        del sys.modules[name]
     return plugins, errors
 
 
@@ -293,7 +348,10 @@ def build_routes(plugins):
         return True
 
     for pid, p in plugins.items():
-        m = p.MANIFEST
+        m = manifest_of(pid, p)
+        if m is None:
+            errors.append("%s：MANIFEST 读取异常，已停用" % pid)
+            continue
         sh = m.get("shift") or {}
         cc = sh.get("cc")
         if cc is not None:
@@ -321,14 +379,19 @@ def build_routes(plugins):
 def public_defs(plugins):
     """前端渲染契约：名称/文件/端口/槽位音域/移调卡/预载号/卡片行。"""
     out = []
+    files = _FILES        # 单次取引用：装载重绑不中断本次渲染（跨表
+                          # check-then-act 在 HTTP 线程可撞上热重载）
     for pid, p in plugins.items():
-        m = p.MANIFEST
+        m = manifest_of(pid, p)
+        if m is None:
+            continue
         sh = m.get("shift") or {}
         ports = m.get("ports") or {}
         out.append({
             "id": pid,
             "name": str(m.get("name") or pid),
-            "file": pathlib.Path(_FILES[pid]).name if pid in _FILES else None,
+            "file": pathlib.Path(files[pid]).name
+                    if pid in files else None,
             "ports": {"in": bool(ports.get("in", True)),
                       "out": bool(ports.get("out", True))},
             "slots": [m["slots"]["from"], m["slots"]["to"]],

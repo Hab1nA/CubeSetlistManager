@@ -117,6 +117,11 @@ try:
         "logCard:!!document.getElementById('logcard')&&"
         "!!document.getElementById('logcard').closest('#p-console')}")
     expect = int(os.environ.get("SMOKE_INSTS", "2"))
+    # 前次冒烟中途崩溃可能残留已导入的 smoke 插件：先清一次再计数
+    #（best-effort，无残留时该删除请求返回业务错误属正常）
+    js("await fetch('/plugins/delete',{method:'POST',"
+       "headers:{'Content-Type':'application/json'},"
+       "body:JSON.stringify({id:'smoke'})}).catch(()=>{})")
     checks["inst-defs"] = js(
         "const r=await fetch('/instruments');const d=await r.json();"
         "return (d.defs||[]).length===%d && (d.errors||[]).length===0"
