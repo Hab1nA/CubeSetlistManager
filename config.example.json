@@ -16,7 +16,7 @@
   "dawSettings": {
     "cubase": {
       "dawExe": "C:\\Program Files\\Steinberg\\Cubase 15\\Cubase15.exe",
-      "projectsRoot": "C:\\Users\\XKZ\\Documents\\Cubase Projects"
+      "projectsRoot": "C:\\Users\\你\\Documents\\Cubase Projects"
     },
     "studioone": {
       "dawExe": "C:\\Program Files\\PreSonus\\Studio One 7\\Studio One.exe",
