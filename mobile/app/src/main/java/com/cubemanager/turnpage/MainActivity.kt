@@ -52,9 +52,11 @@ class MainActivity : Activity() {
     private var timeoutTask: Runnable? = null
 
     companion object {
-        // 私网/环回 IPv4（与电脑端 valid_push_ip 同族规则）
+        // 私网/环回 IPv4（与电脑端 valid_push_ip 同族规则，含 Tailscale
+        // 的 100.64–100.127 CGNAT 段——同族同步，别单边扩）
         private val PRIVATE_HOST = Regex(
-            "^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|127\\.)[\\d.]+$")
+            "^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|127\\." +
+            "|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)[\\d.]+$")
         private const val DEFAULT_ADDR = "192.168.137.1:8767"
 
         @Volatile
