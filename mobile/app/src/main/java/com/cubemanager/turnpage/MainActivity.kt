@@ -376,7 +376,7 @@ class MainActivity : Activity() {
     private fun connect(url: String) {
         val host = android.net.Uri.parse(url).host
         if (host == null || !PRIVATE_HOST.matches(host)) {
-            showStatus("仅支持局域网地址（10. / 192.168. / 172.16-31. 段）", true)
+            showStatus("仅支持局域网/Tailscale 地址（10. / 192.168. / 172.16-31. / 100.64-127. 段）", true)
             return
         }
         webView.stopLoading()
