@@ -67,6 +67,7 @@ def _app(tmp_path):
     app._transport_state = lambda: "stopped"
     app._cur_point_entry = lambda: setlist_gui.App._cur_point_entry(app)
     app._vj_leave_entry = lambda *a: None   # VJ 媒体不在本测范围（真实现碰 ctl/sync）
+    app.sync = None
     return app
 
 

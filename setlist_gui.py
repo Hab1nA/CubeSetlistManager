@@ -1713,6 +1713,10 @@ class App:
                 #   poll 先于 finish 判 finished 会把手动选的段直接跳过。
                 #   停止键需求在 reset 前采样的 was_live 里（S1 开关语义）
             self._vj_leave_entry()   # 上一条目的一遍停视频让位默认 VJ
+            if self.sync is not None:
+                # 换条目停走带属「条目结束」：默认/循环背景在切歌空档保持
+                # （手动暂停仍走 mark_manual 冻结）
+                self.sync.mark_entry_end()
             threading.Thread(target=self._goto_worker,
                              args=(i, entry, play_after, was_live, adopt,
                                    gen, getattr(self, "_delay_seq", 0)),
@@ -1735,6 +1739,9 @@ class App:
         # 跨工程打开前先让上一条目的一遍停视频让位默认 VJ：默认背景要
         # 跨工程保持，旧视频尾巴不得跟到新工程开头
         self._vj_leave_entry()
+        if self.sync is not None:
+            # 关开工程期间走带断流属「条目结束」：背景保持不被 poll 暂停
+            self.sync.mark_entry_end()
         # 发起时的延迟起播代际：装载期间按停止/全停/新切换后，收尾的
         # 自动起播不得把走带拉起来（_finish_switch_common 比对）
         self._switch_seq = getattr(self, "_delay_seq", 0)
@@ -3545,8 +3552,9 @@ class App:
             idxs = [i for i, k in enumerate(self.pl_keys) if k == key]
             if not idxs:
                 return "条目不在播放列表里"
-            # 末位条目无下一行可推进：仅可播完停止（驳回其它行为）
-            if beh and len(self.pl_keys) - 1 in idxs:
+            # 末位条目无下一行可推进：推进行为驳回，但显式「播完停止」放行
+            # （它不是推进；UI 的「播完停止」选项即发 stop，别再被拦）
+            if beh and beh != "stop" and len(self.pl_keys) - 1 in idxs:
                 return "已是播放列表末尾，仅可播完停止"
             # 平行表先补齐/裁齐到 pl_keys 长度（历史漂移兜底），再逐位套用
             self.end_beh += [""] * (len(self.pl_keys) - len(self.end_beh))

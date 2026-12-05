@@ -47,8 +47,10 @@ POLL_SEC = 0.1         # 看门狗轮询间隔
 NOTE_SUPPRESS = 0.2    # 音符到达后此窗口内不恢复旧视频（磁吸对齐音符起播时，切换归音符管）
 FALLBACK_PROBE_SEC = 0.4   # 默认回落 ENDED 探测节流：未节流时每个轮询
                            # （100ms）都会发一次 GetMediaInputStatus
-ENTRY_END_TTL = 3.0        # 曲终自动停窗口：watcher 停走带指令到断流生效
-                           # 的几拍内按「正常曲终」处理（循环/默认不暂停）
+ENTRY_END_GRACE = 2.0      # 曲终自动停标记的过期门：标记后走带仍持续播放
+                           # 超过这么久=停走带指令没生效（不是正常曲终），
+                           # 清标记。曲间空档无论多长都保持（默认/循环背景
+                           # 要一直在屏，旧 3s TTL 会在长空档里误暂停背景）
 # C4(72) → 1.mp4，向上每个音顺延：C#4(73) → 2.mp4 … F6(101) → 30.mp4
 NOTE_MAP = {n: "%d.mp4" % (n - 71) for n in range(72, 102)}
 NOTE_MAP[102] = None  # F#6 → 熄屏
@@ -677,11 +679,12 @@ class TransportSync:
         self.video_state = "stopped"
         self.current_video = None   # 最近成功触发的视频文件名（仅展示用）
         self._fallback_active = False   # 在播的是默认回落（poll 豁免判它）
-        # 曲终自动停窗口：watch 判到条目结束→停走带期间置 TTL 标记，走带
-        # 断流按「正常曲终」处理（循环/默认背景不暂停，规则3）；非该窗口
-        # 的走带中断=手动暂停/停止（循环/默认也冻结，规则5）。用 TTL 而非
-        # 永久布尔：DAW 里恢复播放不经过本软件时标记会自动过期。
-        self._end_stop_until = 0.0
+        # 曲终自动停标记：watch 判到条目结束→停走带期间置标记，走带断流按
+        # 「正常曲终」处理（循环/默认背景不暂停，规则3）；非该窗口的走带
+        # 中断=手动暂停/停止（循环/默认也冻结，规则5）。标记不按时间过期：
+        # 曲间空档可以任意长（默认背景必须一直在屏），只在播放重新持续
+        # ENTRY_END_GRACE 秒后（=停走带没生效）或本软件手动动作时清除。
+        self._end_stop_at = 0.0
         # 手动暂停标记：非曲终窗口的走带中断冻结了在播视频（规则5）。
         # 置位后在走带恢复前不得被循环/默认背景豁免自动复活。
         self._manual_paused = False
@@ -729,28 +732,34 @@ class TransportSync:
 
     def mark_entry_end(self):
         """条目到结尾（自动停走带/推进）：随后断流属正常曲终，循环/默认
-        背景保持（规则3）。TTL 窗口盖住停走带指令生效的几拍。"""
+        背景保持（规则3）。标记一直有效到「播放重新持续 ENTRY_END_GRACE
+        秒」或本软件手动动作——曲间空档多长都不误暂停背景。"""
         with self._lock:
-            self._end_stop_until = time.time() + ENTRY_END_TTL
+            self._end_stop_at = time.time()
 
     def entry_end_pending(self):
         with self._lock:
-            return time.time() < self._end_stop_until
+            return self._end_stop_at > 0.0
 
     def mark_manual(self):
-        """用户手动走带动作（本软件暂停/停止/播放/回零）：解除曲终窗口
+        """用户手动走带动作（本软件暂停/停止/播放/回零）：解除曲终标记
         ——随后的断流按手动暂停处理（规则5）。"""
         with self._lock:
-            self._end_stop_until = 0.0
+            self._end_stop_at = 0.0
 
     def manual_paused(self):
         with self._lock:
             return self._manual_paused
 
     def on_clock(self):
+        now = time.time()
         with self._lock:
             self._enabled = True
-            self._last_pulse = time.time()
+            self._last_pulse = now
+            # 曲终标记后走带又持续播放了 GRACE 秒：停走带指令没生效，
+            # 这不是正常曲终，标记作废（之后的停/暂停按手动处理）
+            if self._end_stop_at and now - self._end_stop_at > ENTRY_END_GRACE:
+                self._end_stop_at = 0.0
 
     def reset(self):
         """跟随基线复位（时码端口热切换时调用）：跟随态与脉冲计时清零，

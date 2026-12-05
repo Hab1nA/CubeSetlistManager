@@ -129,7 +129,7 @@ def test_plcmd_setend():
     assert sg.App._pl_cmd_web(app, "setend", "pt:A/歌一#3",
                               {"beh": "playnext"}) is None
     assert app.end_beh == ["delay:15", "", "playnext", ""]
-    # 队尾拦截（0.17.0 原闸恢复）：末位条目推进行为驳回，"" 放行
+    # 队尾拦截（0.17.0 原闸恢复）：末位条目推进行为驳回，""/stop 放行
     app = _setend_app(["B", "pt:A#1", "pt:A#2"])
     assert sg.App._pl_cmd_web(app, "setend", "pt:A#2",
                               {"beh": "next"}) == "已是播放列表末尾，仅可播完停止"
@@ -139,6 +139,10 @@ def test_plcmd_setend():
     assert sg.App._pl_cmd_web(app, "setend", "pt:A#1",
                               {"beh": "next"}) is None
     assert app.end_beh == ["", "next", ""]
+    # 显式「播完停止」不是推进行为：末位也允许保存（UI 选项即发 stop）
+    assert sg.App._pl_cmd_web(app, "setend", "pt:A#2",
+                              {"beh": "stop"}) is None
+    assert app.end_beh == ["", "next", "stop"]
     # 不在播放列表 / 非法值
     app = _setend_app(["A/歌一", "B/歌二"])
     assert sg.App._pl_cmd_web(app, "setend", "A/歌一",

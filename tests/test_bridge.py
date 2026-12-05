@@ -126,11 +126,25 @@ def test_loop_video_survives_song_end():
     s.on_clock()
     time.sleep(mb.CLOCK_TIMEOUT + 0.05)
     s.mark_entry_end()                              # 曲终自动停（规则3）
+    s._end_stop_at -= 10.0        # 曲间空档可能远长于旧 3s TTL：标记不过期
     for _ in range(5):                              # 连续多拍空档
         s.poll()
         time.sleep(0.05)
     assert ctl.pauses == [] and ctl.sets == []
     assert s.video_state == "playing" and s.current_video == "3.mp4"
+    assert s.entry_end_pending()                    # 仍处曲终态
+
+
+def test_entry_end_mark_expires_when_playback_continues():
+    """曲终标记后走带仍持续播放（停走带指令没生效）→ 超过宽限即作废，
+    之后的停/暂停按手动处理；真正曲终（断流）标记一直有效。"""
+    ctl = _FCtl({"videoLoops": {"3": True}}, "OBS_MEDIA_STATE_PLAYING")
+    s = mb.TransportSync(ctl)
+    s.note_playing("3.mp4")
+    s.mark_entry_end()
+    s._end_stop_at -= mb.ENTRY_END_GRACE + 1.0
+    s.on_clock()
+    assert not s.entry_end_pending()
 
 
 def test_transport_sync_loop_revival_and_blackout():
