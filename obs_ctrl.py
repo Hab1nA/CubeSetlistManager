@@ -748,6 +748,7 @@ class ObsController:
         hit = next((i for i in items["sceneItems"]
                     if i["sourceName"] == name), None)
         if hit is not None:
+            self._fit_side(ws, scene, hit)
             return hit["sceneItemId"]
         have = any(i["inputName"] == name
                    for i in ws.request("GetInputList")["inputs"])
@@ -762,13 +763,33 @@ class ObsController:
                 "inputSettings": {"is_local_file": True,
                                   "clear_on_media_end": True},
                 "sceneItemEnabled": False})
+        self._fit_side(ws, scene, item)
+        return item["sceneItemId"]
+
+    def _fit_side(self, ws, scene, item):
+        """等比铺满画布（v5 平铺字段）。**不得用 v4 的嵌套 position/bounds**
+        ——obs-websocket v5 只读 positionX/positionY/boundsWidth/boundsHeight，
+        嵌套键被静默忽略：boundsType 生效而 bounds 仍是 0×0，SCALE_INNER 零
+        尺寸项启用也画不出任何画面（2026-12-05 真机取证：B 侧一直是 0×0，
+        A/B 预载从未真正显示过）。已正常的项不动（尊重手调）；老版本留下的
+        0 尺寸项在此顺手修复。"""
+        tr = item.get("sceneItemTransform") or {}
+        bt = tr.get("boundsType")
+        w = float(tr.get("boundsWidth") or 0)
+        h = float(tr.get("boundsHeight") or 0)
+        # 已有有效尺寸就不动（含 SCALE_TO_WIDTH/HEIGHT 只用一维、另一维
+        # 为 0 的合法配置）；两维全 0 的非 NONE 项=当年嵌套字段写丢的
+        # 隐形源，必须修复
+        if bt not in (None, "", "OBS_BOUNDS_NONE") and (w > 0 or h > 0):
+            return
+        cv = self._canvas(ws)
         ws.request("SetSceneItemTransform", {
             "sceneName": scene, "sceneItemId": item["sceneItemId"],
             "sceneItemTransform": {
-                "position": {"x": 0, "y": 0}, "alignment": 5,
+                "alignment": 5, "boundsAlignment": 0,
                 "boundsType": "OBS_BOUNDS_SCALE_INNER",
-                "bounds": self._canvas(ws)}})
-        return item["sceneItemId"]
+                "boundsWidth": cv["x"], "boundsHeight": cv["y"],
+                "positionX": 0.0, "positionY": 0.0}})
 
     def _canvas(self, ws):
         vid = ws.request("GetVideoSettings")

@@ -396,7 +396,11 @@ class _FakeWS:
         if kind == "GetSceneItemList":
             return {"sceneItems": [
                 {"sourceName": n, "sceneItemId": v[0],
-                 "sceneItemEnabled": v[1]} for n, v in self.items.items()]}
+                 "sceneItemEnabled": v[1],
+                 "sceneItemTransform": {
+                     "boundsType": "OBS_BOUNDS_SCALE_INNER",
+                     "boundsWidth": 1920, "boundsHeight": 1080}}
+                for n, v in self.items.items()]}
         if kind == "GetInputList":
             return {"inputs": [{"inputName": n} for n in self.items]}
         if kind == "GetMediaInputStatus":
@@ -570,10 +574,47 @@ def test_ensure_creates_missing_sides():
     # （A 若 enabled 建出，切场景/分组场景下可能带残留文件上屏，P1-5）
     assert ws.items["舞台视频"][1] is False
     assert ws.items["舞台视频 B"][1] is False
-    assert "SetSceneItemTransform" in ws.kinds      # 等比铺满画布
+    tr = [c for c in ws.calls if c[0] == "SetSceneItemTransform"][0][1]
+    # v5 只认平铺字段：嵌套 position/bounds 会被静默忽略 → bounds 0×0，
+    # 启用后画不出画面（2026-12-05 真机实证）
+    assert tr["sceneItemTransform"]["boundsWidth"] == 1920
+    assert tr["sceneItemTransform"]["boundsHeight"] == 1080
+    assert tr["sceneItemTransform"]["boundsType"] == "OBS_BOUNDS_SCALE_INNER"
+    assert "bounds" not in tr["sceneItemTransform"]
+    assert "position" not in tr["sceneItemTransform"]
     assert ctl._active == "A"
     ctl._ensure_media_input(ws)                     # 幂等：不重建
     assert ws.kinds.count("CreateInput") == 2
+
+
+def test_ensure_repairs_legacy_zero_bounds():
+    """连接校准修复老版本留下的 0×0 场景项（v4 嵌套字段写不进去的遗留），
+    正常项不动。SCALE_INNER + 零 bounds = 启用后也画不出画面的隐形源。"""
+
+    class _W(_FakeWS):
+        def __init__(self):
+            super().__init__()
+            self.tr = {
+                "舞台视频": {"boundsType": "OBS_BOUNDS_STRETCH",
+                             "boundsWidth": 1920, "boundsHeight": 1080},
+                "舞台视频 B": {"boundsType": "OBS_BOUNDS_SCALE_INNER",
+                               "boundsWidth": 0, "boundsHeight": 0}}
+
+        def request(self, kind, payload=None, **kw):
+            if kind == "GetSceneItemList":
+                return {"sceneItems": [
+                    {"sourceName": n, "sceneItemId": v[0],
+                     "sceneItemEnabled": v[1],
+                     "sceneItemTransform": self.tr[n]}
+                    for n, v in self.items.items()]}
+            return super().request(kind, payload, **kw)
+
+    ctl = ObsController({})
+    ws = _W()
+    ctl._ensure_media_input(ws)
+    fits = [c for c in ws.calls if c[0] == "SetSceneItemTransform"]
+    assert len(fits) == 1 and fits[0][1]["sceneItemId"] == 9
+    assert fits[0][1]["sceneItemTransform"]["boundsWidth"] == 1920
 
 
 def test_preload_loads_hidden_side(tmp_path):

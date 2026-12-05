@@ -27,9 +27,17 @@ class _FakeWs:
         if method == "GetSceneItemList":
             return {"sceneItems": [   # A/B 双侧场景项（A 可见 B 隐藏）
                 {"sourceName": "舞台视频", "sceneItemId": 1,
-                 "sceneItemEnabled": True},
+                 "sceneItemEnabled": True,
+                 "sceneItemTransform": {"boundsType": "OBS_BOUNDS_SCALE_INNER",
+                                        "boundsWidth": 1920,
+                                        "boundsHeight": 1080}},
                 {"sourceName": "舞台视频 B", "sceneItemId": 2,
-                 "sceneItemEnabled": False}]}
+                 "sceneItemEnabled": False,
+                 "sceneItemTransform": {"boundsType": "OBS_BOUNDS_SCALE_INNER",
+                                        "boundsWidth": 1920,
+                                        "boundsHeight": 1080}}]}
+        if method == "GetVideoSettings":
+            return {"baseWidth": 1920, "baseHeight": 1080}
         return {}
 
     def close(self):
