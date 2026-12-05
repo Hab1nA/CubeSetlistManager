@@ -10,32 +10,35 @@ from obs_ws import ObsError
 
 
 class _FakeWs:
-    """最小 ws：request 按方法返回形状正确的响应；fail=True 时抛 ObsError。"""
+    """最小 ws：request 按方法返回形状正确的响应；fail=True 时抛 ObsError。
+    三源场景（A 可见 / B 隐藏 / 默认源按需补建）。"""
 
     def __init__(self):
         self.fail = False
         self.requests = []
+        self.items = {"舞台视频": [1, True], "舞台视频 B": [2, False]}
 
     def request(self, method, data=None, timeout=5):
         self.requests.append(method)
         if self.fail:
             raise ObsError("注入失败")
         if method == "GetInputList":
-            return {"inputs": [{"inputName": "舞台视频"}]}
+            return {"inputs": [{"inputName": n} for n in self.items]}
         if method == "GetCurrentProgramScene":
             return {"currentProgramSceneName": "场景"}
         if method == "GetSceneItemList":
-            return {"sceneItems": [   # A/B 双侧场景项（A 可见 B 隐藏）
-                {"sourceName": "舞台视频", "sceneItemId": 1,
-                 "sceneItemEnabled": True,
+            return {"sceneItems": [
+                {"sourceName": n, "sceneItemId": v[0],
+                 "sceneItemEnabled": v[1],
                  "sceneItemTransform": {"boundsType": "OBS_BOUNDS_SCALE_INNER",
                                         "boundsWidth": 1920,
-                                        "boundsHeight": 1080}},
-                {"sourceName": "舞台视频 B", "sceneItemId": 2,
-                 "sceneItemEnabled": False,
-                 "sceneItemTransform": {"boundsType": "OBS_BOUNDS_SCALE_INNER",
-                                        "boundsWidth": 1920,
-                                        "boundsHeight": 1080}}]}
+                                        "boundsHeight": 1080}}
+                for n, v in self.items.items()]}
+        if method in ("CreateInput", "CreateSceneItem"):
+            name = (data or {}).get("inputName") or (data or {}).get("sourceName")
+            self.items[name] = [100 + len(self.items),
+                                (data or {}).get("sceneItemEnabled", False)]
+            return {"sceneItemId": self.items[name][0]}
         if method == "GetVideoSettings":
             return {"baseWidth": 1920, "baseHeight": 1080}
         return {}

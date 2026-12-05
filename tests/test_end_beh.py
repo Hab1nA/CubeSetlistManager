@@ -237,7 +237,10 @@ def _advance_app(lib_of, pl, cur, end_beh=None):
         _auto_play=lambda: app.plays.append(1),
         _schedule_delay_play=lambda i, d: app.delayed.append((i, d)),
         _delay_play_rearm=lambda seq, key, tries, ptries:
-            app.rearms.append((seq, key, tries, ptries)))
+            app.rearms.append((seq, key, tries, ptries)),
+        sync=None,                      # VJ 媒体不在本测范围
+        _vj_leave_entry=lambda: app.left.append(1))
+    app.left = []
     app.transports = []
     app.rearms = []
     app.plays = []
@@ -258,6 +261,7 @@ def test_advance_song_end_semantics():
                        end_beh=["", "stop", ""])
     sg.App._advance(app)
     assert app.switches == [(1, True)]          # 段间 ""：默认链进接播
+    assert app.left == [1]                      # 规则2：条目结束即让位默认
     app.cur = 1
     app.switches = []                           # 清第一段记录：只看本次推进
     sg.App._advance(app)
@@ -267,6 +271,7 @@ def test_advance_song_end_semantics():
     app2 = _advance_app({"A": "A", "B": "B"}, ["A", "B"], cur=0)
     sg.App._advance(app2)
     assert app2.switches == [] and any("播完停止" in m for m in app2.logs)
+    assert app2.left == [1]                     # 列表尾/播完停止也要让位默认
 
 
 def test_advance_mid_song_explicit_values():

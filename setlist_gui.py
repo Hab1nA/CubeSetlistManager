@@ -798,7 +798,7 @@ class App:
             t.join(8)
         try:
             if self.ctl is not None:
-                self.ctl.stop_media()
+                self.ctl.stop_media(clear_default=True)   # 退出：默认源也清空
                 self.ctl.enabled = False
                 self.ctl.shutdown()
         except Exception:
@@ -843,13 +843,20 @@ class App:
     # ---- 后台线程：起服务 + 扫素材库 + 探时长 ----
 
     def _on_obs_connected(self):
-        """OBS 连上（含重连）后回调（连接线程）：报状态，按设置恢复投影。
-        静音不由回调重放：连接循环在回调前已 _set_mute 同步过（obs_ctrl
-        「静音偏好随每次连接同步」），回调再发=重复 RPC+失败级联。"""
+        """OBS 连上（含重连）后回调（连接线程）：报状态，按设置恢复投影，
+        再按规则 1 补默认背景（屏上无在播视频时）。静音不由回调重放：
+        连接循环在回调前已 _set_mute 同步过（obs_ctrl「静音偏好随每次
+        连接同步」，回调再发=重复 RPC+失败级联）。"""
         self.q.put("OBS 已连接")
         if self.ctl.cfg.get("projectorMonitor", "") not in ("", None, -1) \
                 and not self.ctl.apply_projector():
             self.q.put("VJ显示位置未恢复：%s" % self.ctl.last_error)
+        sync = self.sync
+        if sync is not None and not sync.blackout_active():
+            target = mb.default_target(self.ctl.cfg)
+            if target and self.ctl.ensure_default_visible():
+                sync.fallback_start(target)
+                self.q.put("默认 VJ 已上屏")
 
     def _obs_autostart_effective(self):
         """OBS 自动拉起的生效值，三重门：obs.autoStart 独立配置 ∧
@@ -973,8 +980,7 @@ class App:
                 self.sync = mb.TransportSync(self.ctl, on_event=self.q.put)
                 self.watch = advance.AdvanceWatch(
                     on_finished=lambda: self.calls.put(self._advance),
-                    on_stop_transport=lambda: self.calls.put(
-                        lambda: self._transport("stop")),
+                    on_stop_transport=self._auto_stop_transport,
                     on_event=self.q.put,
                     clock_timeout=mb.CLOCK_TIMEOUT)
                 self.watch.set_armed(True)   # 常备武装：曲尾自动停走带（未定义
@@ -994,7 +1000,7 @@ class App:
                 # 解码器居中分髮：QF 逐条喂三态、装配位置喂推进；全帧只进位置
                 self.mtc = mtc.Decoder(on_qf=self.sync.on_clock,
                                        on_position=self.watch.on_position,
-                                       on_full=self.watch.on_full_position)
+                                       on_full=self._on_full_position)
                 try:
                     if self.clock_hint:
                         self.clock_port = mb.MidiIn(
@@ -1643,6 +1649,7 @@ class App:
             self.q.put("歌单项不在素材库里：%s" % key)
             return False
         # 换工程/换定位点=现场语义切换：在途 C2 预载事务作废（§5.2）
+        self._vj_op_at = time.time()   # 切换：回零检测守卫窗
         self._vj_cancel_transaction("换歌取消")
         # 「排队」回放也是用户请求：busy 期间点的裸条目在工程打开完成后
         # 回放，若不认这条快路径会立刻关掉刚打开的同一条目再开（审查实证）。
@@ -1705,6 +1712,7 @@ class App:
                 #   残留——GOTO 全帧把位置挪到新段起点恰好武装 played 条件，
                 #   poll 先于 finish 判 finished 会把手动选的段直接跳过。
                 #   停止键需求在 reset 前采样的 was_live 里（S1 开关语义）
+            self._vj_leave_entry()   # 上一条目的一遍停视频让位默认 VJ
             threading.Thread(target=self._goto_worker,
                              args=(i, entry, play_after, was_live, adopt,
                                    gen, getattr(self, "_delay_seq", 0)),
@@ -1724,6 +1732,9 @@ class App:
             return False
         self._switch_key = key      # 快照：完成时按 key 归属，防编排变动张冠李戴
         self._play_after_switch = play_after
+        # 跨工程打开前先让上一条目的一遍停视频让位默认 VJ：默认背景要
+        # 跨工程保持，旧视频尾巴不得跟到新工程开头
+        self._vj_leave_entry()
         # 发起时的延迟起播代际：装载期间按停止/全停/新切换后，收尾的
         # 自动起播不得把走带拉起来（_finish_switch_common 比对）
         self._switch_seq = getattr(self, "_delay_seq", 0)
@@ -1821,6 +1832,7 @@ class App:
         停止态收全帧即跟随定位，先停后定位语义与 Cubase 相同）。
         输出口缺席先就地补开：loopMIDI 晚于本程序启动时，同工程定位不能
         因暂时没口退化成重开工程（重开同样发不出 GOTO，只会更糟）。"""
+        self._vj_op_at = time.time()   # 本软件发起的定位：回零检测守卫窗
         if self.mmc_out is None:
             self._open_mmc_out(quiet=True)
         if self.mmc_out is None:
@@ -1839,6 +1851,21 @@ class App:
             return False
         self._goto_ack = (pre, time.time(), label)
         return True
+
+    def _on_full_position(self, pos):
+        """全帧位置回调（mtc decode 线程）：转发看门狗；附带检测 DAW 侧
+        手动回零（规则6）——位置从 >1s 跳到 ~0 且不在本软件发起动作的
+        守卫窗内。本软件播放键/回零/切点 GOTO/切换都设守卫窗；循环与
+        已在屏的默认由 _vj_reset_stage 自行保持，不会被误清。"""
+        prev = self.watch.position() if self.watch is not None else None
+        if self.watch is not None:
+            self.watch.on_full_position(pos)
+        if pos is None or prev is None or prev <= 1.0 or pos > 0.05:
+            return
+        if time.time() - getattr(self, "_vj_op_at", 0.0) <= 1.5:
+            return                      # 本软件动作（含 DAW 内部回零）引起
+        self.q.put("DAW 回零 → 默认 VJ")
+        self._vj_reset_stage()
 
     def _drop_mmc_out(self):
         """弃定位输出口（发送失败/热切换）：开弃互斥，防与补开并发双开。"""
@@ -2334,8 +2361,9 @@ class App:
                         sync = getattr(self, "sync", None)
                         if sync is not None:
                             # 旧源已删、新源空文件=画面归黑：状态面同步
-                            # 收敛，不得滞留 playing（复审 retire 缺口）
-                            sync.blackout()
+                            # 收敛，不得滞留 playing（复审 retire 缺口）。
+                            # 非显式黑场：之后配置默认仍可补屏（规则1）
+                            sync.converge_stopped()
             mon_prev = None
             if mon is not None:
                 mon_prev = ctl.cfg.get("projectorMonitor", "") or ""
@@ -2423,7 +2451,38 @@ class App:
                         if not ctl.set_looping(mode == "loop"):
                             self.q.put("循环热应用未生效：%s" % ctl.last_error)
                     threading.Thread(target=_apply, daemon=True).start()
+        if old_default != new_default:
+            self._apply_default_change(cur)
         return None
+
+    def _apply_default_change(self, cur):
+        """默认槽位变更的落点（规则 1/7/8）：在播旧默认→热切新默认；
+        空屏且非显式黑场→立即补默认；其余→刷新默认源 D 的常驻预载。"""
+        ctl, sync = self.ctl, self.sync
+        if ctl is None:
+            return
+        target = mb.default_target(ctl.cfg)
+
+        def work():
+            if target and sync is not None \
+                    and getattr(sync, "_fallback_active", False) \
+                    and not ctl.default_for(cur):
+                if ctl.show_default():
+                    sync.fallback_start(target)
+                    self.q.put("默认 VJ 已切换")
+                else:
+                    self.q.put("默认 VJ 切换失败：%s" % ctl.last_error)
+            elif target and sync is not None and not sync.blackout_active() \
+                    and sync.video_state == "stopped":
+                if ctl.show_default():
+                    sync.fallback_start(target)
+                    self.q.put("默认 VJ 已上屏")
+                else:
+                    self.q.put("默认 VJ 上屏失败：%s" % ctl.last_error)
+            elif not ctl.refresh_default():
+                self.q.put("默认 VJ 预载失败：%s" % ctl.last_error)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _settings_apply_web(self, p):
         """设置页保存：
@@ -3812,12 +3871,25 @@ class App:
         else:
             self.q.put("已在播放列表开头")
 
+    def _auto_stop_transport(self):
+        """watch 判到曲尾、自动停走带（看门狗线程）：先标记曲终窗口再排队
+        停走带——随后走带断流按「正常曲终」处理（循环/默认背景保持，规则
+        3）；非该窗口的走带中断才当手动暂停冻结一切（规则 5）。"""
+        if self.sync is not None:
+            self.sync.mark_entry_end()
+        self.calls.put(lambda: self._transport("stop"))
+
     def _advance(self):
         """播完推进出口（AdvanceWatch 资格闩闭合后调用）：按当前条目自身的
         播完行为分发——每行=一个独立条目，行值管辖「本行播完→下一行」的
         过渡，显式 stop/next/playnext/delay 在任意行生效（段中 stop=停在
         段间空档不再链进；next=切下一行不起播）。未定义行为（""）沿用
         0.17.0 默认：下一行同歌（段间）→ 链进接播；跨歌/表尾 → 播完停止。"""
+        if self.sync is not None:
+            self.sync.mark_entry_end()   # 曲终窗口：循环背景不暂停（规则3）
+        # 规则2：一遍停视频不得跨条目续播——条目结束即让位默认 VJ（含
+        # 最后一首/列表尾：此处无 switch，必须在推进分发的公共入口做）
+        self._vj_leave_entry()
         if self.ctrl is not None and self.ctrl.busy:
             self.q.put("自动切换：正在切换中，跳过")
             return
@@ -4111,7 +4183,7 @@ class App:
                 self.mtc = self.mtc or mtc.Decoder(
                     on_qf=self.sync.on_clock,
                     on_position=self.watch.on_position,
-                    on_full=self.watch.on_full_position)
+                    on_full=self._on_full_position)
                 try:
                     self.clock_port = mb.MidiIn(
                         self.clock_hint, lambda n, v: None,
@@ -4199,7 +4271,7 @@ class App:
                         self.mtc = mtc.Decoder(
                             on_qf=self.sync.on_clock,
                             on_position=self.watch.on_position,
-                            on_full=self.watch.on_full_position)
+                            on_full=self._on_full_position)
                     self.clock_port = mb.MidiIn(
                         self.clock_hint, lambda n, v: None,
                         on_mtc=self.mtc.feed, on_f8=self.mtc.note_f8,
@@ -4247,6 +4319,12 @@ class App:
     def _transport_thread(self, action):
         # 焦点收口在 daw_ctrl.transport 内（还原操作前前台，不再事后
         # 收回本软件——踩钉/手机触发时用户原窗口可能不是本软件）
+        self._vj_op_at = time.time()   # 本软件走带动作：回零检测守卫窗
+        if self.sync is not None:
+            if action == "stop" and self.sync.entry_end_pending():
+                pass                    # 曲终自动停：保留曲终窗口（规则3）
+            else:
+                self.sync.mark_manual()  # 手动走带动作：解除曲终窗口（规则5）
         if action in ("stop", "rewind"):
             # 停止/回零=现场语义切换：在途 C2 预载事务作废（§5.2）
             self._vj_cancel_transaction("取消")
@@ -4268,11 +4346,15 @@ class App:
 
     def _vj_reset_stage(self):
         """回零清台（_transport_thread 的 rewind 两路收口处调用）：有默认
-        VJ → 回落循环它；否则熄屏归黑。OBS 动作走工作线程（与 panic/
-        settings 同纪律，不占主线程）；state 收敛仅在动作成功时（与 note
-        worker 同款纪律——失败画面未动，不撒谎）。"""
+        VJ → 回落循环它；否则熄屏归黑。循环槽位与回落中的默认不打断（它们
+        是应跨曲目保持的背景，保持到新的 VJ 信号；最后一首曲终后也一样），
+        只清一遍停视频的定格画面。OBS 动作走工作线程（与 panic/settings 同
+        纪律，不占主线程）；state 收敛仅在动作成功时（与 note worker 同款
+        纪律——失败画面未动，不撒谎）。"""
         ctl, sync = self.ctl, self.sync
         if ctl is None:
+            return
+        if sync is not None and sync.background_holding():
             return
         target = mb.default_target(ctl.cfg)
         t_mark = getattr(sync, "_last_note", 0.0) if sync is not None else 0.0
@@ -4285,7 +4367,7 @@ class App:
                     and getattr(sync, "_last_note", 0.0) != t_mark:
                 return
             # 回零清台=用户最新意图，允许点亮黑场：不带代际守卫
-            if target and ctl.set_media(target, True):
+            if target and ctl.show_default():
                 if sync is not None:
                     sync.fallback_start(target)
                 self.q.put("回零 → 默认 VJ 循环")
@@ -4293,12 +4375,45 @@ class App:
             err = ctl.last_error if target else ""
             if ctl.stop_media():
                 if sync is not None:
-                    sync.blackout()
+                    sync.converge_stopped()
                 if target:
                     self.q.put("回零默认回落失败：%s，已熄屏" % err)
             elif target:
                 self.q.put("回零默认回落失败：%s，熄屏未生效:%s"
                            % (err, ctl.last_error))
+
+        threading.Thread(target=apply, daemon=True).start()
+
+    def _vj_leave_entry(self):
+        """换条目（换歌/切定位点/换工程）时，上一条目的一遍停视频不跨段
+        续播：有默认 VJ 就换成它，回落态与循环槽位不打断（默认背景与幕间
+        循环本就跨段保持）。不清一遍停视频则曲终暂停在最后一帧的旧视频
+        会等下一曲恢复走带后续播尾巴，默认背景迟迟不上屏（真机 12-05：
+        视频长度≈曲长时每次都命中）。走默认源预载换切（规则 7/8），OBS
+        动作在工作线程，不占调用线程。"""
+        ctl, sync = self.ctl, self.sync
+        if ctl is None or sync is None or not sync.one_shot_playing():
+            return
+        target = mb.default_target(ctl.cfg)
+        if not target:
+            return
+        t_mark = getattr(sync, "_last_note", 0.0)
+        # 同一拍里 _advance 与 _switch 都会调本方法（列表尾推进/自动链进）：
+        # 后者接管，避免两个线程各发一次默认换切（多一次无谓 RESTART）
+        self._vj_leave_seq = getattr(self, "_vj_leave_seq", 0) + 1
+        seq = self._vj_leave_seq
+
+        def apply():
+            # 排队期间来了新的 VJ 触发（用户换条目同时又发了槽位音符）：
+            # 回落不得盖掉更新的意图（与 _vj_reset_stage 同口径）
+            if getattr(sync, "_last_note", 0.0) != t_mark \
+                    or seq != getattr(self, "_vj_leave_seq", 0):
+                return
+            if ctl.show_default():
+                sync.fallback_start(target)
+                self.q.put("换条目 → 默认 VJ 循环")
+            else:
+                self.q.put("换条目默认回落失败：%s" % ctl.last_error)
 
         threading.Thread(target=apply, daemon=True).start()
 

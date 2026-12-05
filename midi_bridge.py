@@ -47,6 +47,8 @@ POLL_SEC = 0.1         # 看门狗轮询间隔
 NOTE_SUPPRESS = 0.2    # 音符到达后此窗口内不恢复旧视频（磁吸对齐音符起播时，切换归音符管）
 FALLBACK_PROBE_SEC = 0.4   # 默认回落 ENDED 探测节流：未节流时每个轮询
                            # （100ms）都会发一次 GetMediaInputStatus
+ENTRY_END_TTL = 3.0        # 曲终自动停窗口：watcher 停走带指令到断流生效
+                           # 的几拍内按「正常曲终」处理（循环/默认不暂停）
 # C4(72) → 1.mp4，向上每个音顺延：C#4(73) → 2.mp4 … F6(101) → 30.mp4
 NOTE_MAP = {n: "%d.mp4" % (n - 71) for n in range(72, 102)}
 NOTE_MAP[102] = None  # F#6 → 熄屏
@@ -675,6 +677,17 @@ class TransportSync:
         self.video_state = "stopped"
         self.current_video = None   # 最近成功触发的视频文件名（仅展示用）
         self._fallback_active = False   # 在播的是默认回落（poll 豁免判它）
+        # 曲终自动停窗口：watch 判到条目结束→停走带期间置 TTL 标记，走带
+        # 断流按「正常曲终」处理（循环/默认背景不暂停，规则3）；非该窗口
+        # 的走带中断=手动暂停/停止（循环/默认也冻结，规则5）。用 TTL 而非
+        # 永久布尔：DAW 里恢复播放不经过本软件时标记会自动过期。
+        self._end_stop_until = 0.0
+        # 手动暂停标记：非曲终窗口的走带中断冻结了在播视频（规则5）。
+        # 置位后在走带恢复前不得被循环/默认背景豁免自动复活。
+        self._manual_paused = False
+        # 显式黑场标记（102/全停）：规则1的默认补屏不得覆盖，直到新 VJ
+        # 信号/回零（规则4）
+        self._blackout = False
         self._lock = threading.Lock()
 
     def is_following(self):
@@ -683,20 +696,56 @@ class TransportSync:
     def set_state(self, state):
         with self._lock:
             self.video_state = state
+            if state != "paused":
+                self._manual_paused = False
 
     def note_seen(self):
         with self._lock:
             self._last_note = time.time()
 
     def blackout(self):
-        """程序侧熄屏（全停/黑场/回零收敛）后的状态收敛：这些路径直调
-        ctl.stop_media() 不经音符 worker，循环豁免又让 poll 不再借走带
-        断流兜底收敛，必须显式归位，否则 UI 恒显「播放中」盖住真实黑场。
-        回落旗标一并清（显式熄屏/清台优先于默认回落）。"""
+        """显式黑场（102/全停/黑场按钮）状态收敛：stopped+清回落旗标+
+        置显式黑场标记——规则1的默认补屏不得把它盖掉，直到新 VJ 信号或
+        回零（规则4）。"""
         with self._lock:
             self.video_state = "stopped"
             self.current_video = None
             self._fallback_active = False
+            self._blackout = True
+            self._manual_paused = False
+
+    def converge_stopped(self):
+        """非显式黑场的收敛（无默认/默认缺失/改名清屏）：state 回 stopped
+        但不置显式黑场标记——之后配置了默认仍可补屏（规则1）。"""
+        with self._lock:
+            self.video_state = "stopped"
+            self.current_video = None
+            self._fallback_active = False
+            self._manual_paused = False
+
+    def blackout_active(self):
+        with self._lock:
+            return self._blackout
+
+    def mark_entry_end(self):
+        """条目到结尾（自动停走带/推进）：随后断流属正常曲终，循环/默认
+        背景保持（规则3）。TTL 窗口盖住停走带指令生效的几拍。"""
+        with self._lock:
+            self._end_stop_until = time.time() + ENTRY_END_TTL
+
+    def entry_end_pending(self):
+        with self._lock:
+            return time.time() < self._end_stop_until
+
+    def mark_manual(self):
+        """用户手动走带动作（本软件暂停/停止/播放/回零）：解除曲终窗口
+        ——随后的断流按手动暂停处理（规则5）。"""
+        with self._lock:
+            self._end_stop_until = 0.0
+
+    def manual_paused(self):
+        with self._lock:
+            return self._manual_paused
 
     def on_clock(self):
         with self._lock:
@@ -720,6 +769,8 @@ class TransportSync:
             self.current_video = target
             self.video_state = "playing"
             self._fallback_active = False
+            self._blackout = False
+            self._manual_paused = False
 
     def fallback_start(self, target):
         """默认回落起播（ENDED 看守/回零收敛共用）：playing+回落旗标——
@@ -729,6 +780,8 @@ class TransportSync:
             self.current_video = target
             self.video_state = "playing"
             self._fallback_active = True
+            self._blackout = False
+            self._manual_paused = False
 
     def fallback_end(self):
         """回落态终结（UI 改档热应用等写点）：只清回落旗标，不动
@@ -736,6 +789,31 @@ class TransportSync:
         成 playing 会冻死「热开循环立即复活」的 poll 路径（复审 R1）。"""
         with self._lock:
             self._fallback_active = False
+
+    def one_shot_playing(self):
+        """换条目时要让位的一遍停视频：返回 current_video 或 None。回落态
+        （默认背景本就要跨条目保持）与循环槽位（幕间循环跨点保持）都不让
+        位；未播放/已停止不动。暂停态的一遍停同样让位——否则曲终暂停在
+        最后一帧的旧视频会在下一曲开头续播尾巴，默认背景迟迟不上屏。"""
+        with self._lock:
+            cur, state, fallback = (self.current_video, self.video_state,
+                                    self._fallback_active)
+        if fallback or state not in ("playing", "paused") or not cur \
+                or self.ctl is None:
+            return None
+        return None if self.ctl.loop_for(cur) else cur
+
+    def background_holding(self):
+        """在屏的是应跨曲目/条目保持的背景：循环槽位或默认回落（未播放
+        =False）。曲终走带停止、换条目、回零清台都不打断它——循环视频
+        保持到新的 VJ 信号到达（最后一首曲终之后也继续循环）。"""
+        with self._lock:
+            cur, state, fallback = (self.current_video, self.video_state,
+                                    self._fallback_active)
+        if fallback:
+            return True
+        return bool(cur and state in ("playing", "paused")
+                    and self.ctl is not None and self.ctl.loop_for(cur))
 
     def poll(self):
         with self._lock:
@@ -748,32 +826,43 @@ class TransportSync:
         if not enabled:
             return
         if not live and self.video_state == "playing":
-            # 幕间循环/默认回落视频不随走带暂停：走带停了也持续，只被新的
-            # VJ 触发音符/熄屏/全停/回零收敛打断。loop_for 读运行时 cfg
-            # ——webapp 开关热改后，在播槽位的豁免即时跟着变；回落视频的
-            # 槽位自身 loop 标记为 False（互斥），豁免靠 _fallback_active
-            # 旗标（同文件被音符正常触发时旗标已清，该停就停）。
-            if self._fallback_active or self.ctl.loop_for(self.current_video):
+            end_stop = self.entry_end_pending()     # 曲终自动停窗口
+            # 幕间循环/默认回落视频：曲终自动停（entry_end 窗口）不随走带
+            # 暂停——保持到新的 VJ 信号（规则3）；手动暂停/停止（窗口外）
+            # 则连循环/默认一起冻结（规则5）。
+            if (self._fallback_active or self.ctl.loop_for(self.current_video)) \
+                    and end_stop:
+                return
+            # ENDED 源绝不能发 PAUSE：真机实测（2026-12-05）OBS 会把播完
+            # 的源从 0 重新装载并暂停，走带恢复时整段旧视频重播到新歌上、
+            # 默认 VJ 也被这枚「假 paused」拦住。按播完路收尾（默认回落/
+            # 黑场收敛），画面保持清黑而不是悄悄回到第一帧。
+            if self.ctl.media_state() == "OBS_MEDIA_STATE_ENDED":
+                self._default_fallback(force=True)
                 return
             with self._lock:
-                # 发暂停前锁内复核：复核到发送的微窗口里回零收敛/回落起播
-                # 可能已改现场，迟到的 pause 会把刚起的默认视频冻一帧
-                # （复活分支自愈，复核把这个窗口压到网络往返级）
-                if self.video_state != "playing" or self._fallback_active:
+                # 发暂停前锁内复核：复核到发送的微窗口里回零收敛可能已
+                # 改现场（迟到 pause 会把刚起的默认视频冻一帧；复活分支
+                # 自愈）。默认回落不再豁免——规则5：手动暂停连它一起冻结。
+                if self.video_state != "playing":
                     return
             if self.ctl.pause_media():
                 self.set_state("paused")
+                with self._lock:
+                    # 非曲终窗口=手动暂停：循环/默认背景在走带恢复前
+                    # 不得被豁免自动复活（规则5）
+                    self._manual_paused = not end_stop
                 self.on_event("走带暂停 → 视频已暂停")
         elif self.video_state == "paused" and (
-                live or self._fallback_active
-                or self.ctl.loop_for(self.current_video)):
-            # 循环槽位/默认回落完全脱离走带：走带停着也不保持定格（在播
-            # 槽位热开循环 → 立即复活续循环）。_resume_if_worth 先问 OBS
-            # 实况，已播完/已停的照旧不复活。
+                live or (not self._manual_paused and (
+                    self._fallback_active
+                    or self.ctl.loop_for(self.current_video)))):
+            # 循环槽位/默认回落脱离走带（非手动暂停）：走带停着也保持播放
+            # （热开循环立即复活）；手动暂停则等走带恢复（规则5）。
             self._resume_if_worth("走带恢复" if live else (
                 "默认回落" if self._fallback_active else "循环槽位"))
 
-    def _default_fallback(self):
+    def _default_fallback(self, force=False):
         """默认 VJ 回落看守 + ENDED 状态收敛：一遍停视频播完（OBS
         clear_on_media_end 已把画面清黑）后自动切到默认槽位循环，把
         「黑屏等下一条触发」填成默认画面；未设默认时也要收敛 stopped
@@ -781,9 +870,11 @@ class TransportSync:
         playing 态——熄屏/全停/回零收敛置 stopped 天然抑制（显式熄屏
         优先于回落），暂停定格也不抢；循环槽位永不 ENDED、不经此路。
         探测按 FALLBACK_PROBE_SEC 节流（每 100ms 轮询一次会白烧
-        10 RPC/s，还会拉长看门狗与其它 OBS 动作的锁等待）。"""
+        10 RPC/s，还会拉长看门狗与其它 OBS 动作的锁等待）；force=走带
+        停止沿的 ENDED 已由调用方确认，跳过节流立即收尾（不让黑场多等
+        一拍、也不把 ENDED 源交给 PAUSE）。"""
         now = time.time()
-        if now - getattr(self, "_fallback_probe_at", 0.0) \
+        if not force and now - getattr(self, "_fallback_probe_at", 0.0) \
                 < FALLBACK_PROBE_SEC:
             return
         with self._lock:
@@ -793,15 +884,8 @@ class TransportSync:
         if self.ctl.loop_for(cur):
             return          # 循环槽位永不 ENDED：不探测（误报也不收敛）
         target = default_target(self.ctl.cfg)
-        # 有待提交的预载目标时不回落：两者共用同一个隐藏侧，回落会
-        # 覆盖用户刚选好的视频（P1-4），松开 C2 就上错片；无默认的
-        # ENDED 状态收敛不受预载影响（只翻本地状态面，不动 OBS）
-        if target is not None:
-            try:
-                if self.ctl.hidden_file():
-                    return
-            except Exception:
-                pass
+        # C2 待提交目标不再挡住回落：默认视频有专用源 D，回落走 D 的预载
+        # 换切，不碰隐藏视频侧的 C2 目标（规则 1/2/7）。
         self._fallback_probe_at = now
         # 代际快照必须在 media_state **之前**取（对抗审查 P2）：media_state
         # 与 stop_media 同持 ctl._lock 串行——快照后完成的熄屏必被守卫拦下；
@@ -823,8 +907,8 @@ class TransportSync:
             if self._set_state_if("playing", "stopped"):
                 self.on_event("视频播完 → 已黑场（未设默认 VJ）")
             return
-        if self.ctl.set_media(target, True, guard_gen=gen):
-            # set_media 的网络往返期间新触发/回零清台可能已改现场
+        if self.ctl.show_default(guard_gen=gen):
+            # show_default 的网络往返期间新触发/回零清台可能已改现场
             # （双查之后到达的迟到者）：复验磁吸窗（触发意图已记）与
             # 状态面（blackout 等非音符写者）——只拦回落旗标落账。
             # 预载音符不记磁吸窗（on_note 口径）不会被误算（复审 R2/R3）
@@ -843,8 +927,9 @@ class TransportSync:
             return
         else:
             # 默认文件缺失/断连：收敛 stopped 免百毫秒级重试风暴（画面
-            # 本已黑/定格），失败原因浮 last_error
-            self.blackout()
+            # 本已黑/定格），失败原因浮 last_error。非显式黑场（不置
+            # blackout 标记）：修好默认文件后规则1的补屏仍可生效。
+            self.converge_stopped()
             self.on_event("默认 VJ 回落失败：%s" % self.ctl.last_error)
 
     def _resume_if_worth(self, why="走带恢复"):
@@ -868,8 +953,8 @@ class TransportSync:
         elif st is not None:
             # 播完/停止的收敛也清回落旗标：paused+flag 竞态态（迟到 pause
             # 覆写 fallback_start 产生）走此分支时旗标悬置会拦死 ENDED
-            # 看守（审计 A-P2-3）
-            self.blackout()
+            # 看守（审计 A-P2-3）。非显式黑场：不置 blackout 标记。
+            self.converge_stopped()
             self.on_event("视频已播完或停止，不随走带恢复")
 
     def _set_state_if(self, expect, new):
@@ -878,6 +963,8 @@ class TransportSync:
         with self._lock:
             if self.video_state == expect:
                 self.video_state = new
+                if new != "paused":
+                    self._manual_paused = False
                 return True
         return False
 

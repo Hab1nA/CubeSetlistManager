@@ -418,6 +418,8 @@ def test_set_video_mode_method(monkeypatch):
     app = types.SimpleNamespace(
         ctl=_oc.ObsController({"videoLoops": {"2": True}}),
         q=_Q(), sync=None)
+    app._apply_default_change = lambda cur: \
+        sg.App._apply_default_change(app, cur)
     assert sg.App._set_video_mode(app, 76, "loop") is None   # 槽位5 开循环
     assert app.ctl.cfg["videoLoops"] == {"2": True, "5": True}
     assert saved[-1]["obs"]["host"] == "127.0.0.1"          # 单键合并不洗段
@@ -436,6 +438,8 @@ def test_set_video_mode_method(monkeypatch):
     assert app.ctl.cfg["videoLoops"] == {"7": True}
     assert isinstance(sg.App._set_video_mode(app, 74, "bad"), str)  # 坏 mode
     app2 = types.SimpleNamespace(ctl=None, q=_Q(), sync=None)
+    app2._apply_default_change = lambda cur: \
+        sg.App._apply_default_change(app2, cur)
     assert isinstance(sg.App._set_video_mode(app2, 74, "loop"), str)
 
 
@@ -453,6 +457,8 @@ def test_set_video_mode_terminates_fallback(monkeypatch):
     sync = mb.TransportSync(ctl)
     sync.fallback_start("3.mp4")                    # 槽位3 回落中
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._apply_default_change = lambda cur: \
+        sg.App._apply_default_change(app, cur)
     assert sg.App._set_video_mode(app, 74, "off") is None   # 74=槽位3
     assert sync._fallback_active is False \
         and sync.video_state == "playing" \
@@ -469,10 +475,123 @@ def test_set_video_mode_terminates_fallback(monkeypatch):
     sync2.current_video = "3.mp4"
     sync2._fallback_active = True
     app2 = types.SimpleNamespace(ctl=ctl, sync=sync2, q=_Q())
+    app2._apply_default_change = lambda cur: \
+        sg.App._apply_default_change(app2, cur)
     assert sg.App._set_video_mode(app2, 74, "loop") is None
     assert sync2.video_state == "paused" \
         and sync2.current_video == "3.mp4" \
         and sync2._fallback_active is False
+
+
+def test_set_video_mode_hot_swaps_default(monkeypatch):
+    """在播旧默认被改默认到别的槽位：立即换新默认（老默认 looping 永不
+    ENDED，不主动换就一直占屏）；同槽重设默认不重复起播。"""
+    monkeypatch.setattr(sg, "_load_config", lambda: {"obs": {}})
+    monkeypatch.setattr(sg, "_save_config", lambda cfg: None)
+
+    class _C:
+        def __init__(self):
+            self.cfg = {"videoDefault": "3", "videoLoops": {}}
+            self.sets = []
+            self.last_error = ""
+        def loop_for(self, f):
+            return obs_ctrl.ObsController.loop_for(self, f)
+        def default_for(self, f):
+            return obs_ctrl.ObsController.default_for(self, f)
+        def set_media(self, f, loop):
+            self.sets.append((f, loop))
+            return True
+        def show_default(self, guard_gen=None):
+            self.sets.append((mb.default_target(self.cfg), True))
+            return True
+
+    ctl = _C()
+    sync = mb.TransportSync(ctl)
+    sync.fallback_start("3.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._apply_default_change = lambda cur: \
+        sg.App._apply_default_change(app, cur)
+    assert sg.App._set_video_mode(app, 78, "default") is None   # 槽位7=默认
+    for _ in range(100):
+        if ctl.sets:
+            break
+        time.sleep(0.01)
+    assert ctl.sets == [("7.mp4", True)]
+    assert sync.current_video == "7.mp4" and sync._fallback_active is True
+    ctl.sets.clear()
+    assert sg.App._set_video_mode(app, 78, "default") is None   # 同槽重设
+    time.sleep(0.05)
+    assert ctl.sets == []
+
+
+def test_daw_rewind_detection():
+    """DAW 侧手动回零（全帧位置从 >1s 跳到 ~0）→ 默认 VJ（规则6）；
+    本软件走带/GOTO 动作的守卫窗内不误触发。"""
+    class _W:
+        def __init__(self):
+            self.pos = 42.0
+            self.set = []
+        def position(self):
+            return self.pos
+        def on_full_position(self, p):
+            self.set.append(p)
+            self.pos = p
+
+    calls = []
+    app = types.SimpleNamespace(
+        watch=_W(), q=_Q(), _vj_op_at=0.0,
+        _vj_reset_stage=lambda: calls.append(1))
+    sg.App._on_full_position(app, 0.0)       # 42→0：DAW 回零
+    assert calls == [1] and app.watch.set == [0.0]
+    calls.clear()
+    app._vj_op_at = time.time()              # 本软件动作守卫窗内
+    app.watch.pos = 42.0
+    sg.App._on_full_position(app, 0.0)
+    assert calls == []
+
+
+def test_vj_leave_entry_swaps_one_shot_to_default():
+    """换条目（歌/定位点/工程）时一遍停视频让位默认 VJ：默认背景跨条目
+    保持，旧视频尾巴不跟到新条目；回落态/循环槽位不打断（幕间循环本就
+    跨段保持）。"""
+    class _C:
+        def __init__(self):
+            self.cfg = {"videoDefault": "3"}
+            self.sets = []
+            self.last_error = ""
+        def loop_for(self, f):
+            return obs_ctrl.ObsController.loop_for(self, f)
+        def set_media(self, f, loop):
+            self.sets.append((f, loop))
+            return True
+        def show_default(self, guard_gen=None):
+            self.sets.append((mb.default_target(self.cfg), True))
+            return True
+
+    ctl = _C()
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    sg.App._vj_leave_entry(app)
+    for _ in range(100):
+        if ctl.sets:
+            break
+        time.sleep(0.01)
+    assert ctl.sets == [("3.mp4", True)]
+    assert sync._fallback_active is True and sync.current_video == "3.mp4"
+    ctl.sets.clear()
+    sg.App._vj_leave_entry(app)                     # 回落态：不重复起播
+    time.sleep(0.05)
+    assert ctl.sets == []
+
+    ctl2 = _C()
+    ctl2.cfg["videoLoops"] = {"2": True}
+    sync2 = mb.TransportSync(ctl2)
+    sync2.note_playing("2.mp4")
+    app2 = types.SimpleNamespace(ctl=ctl2, sync=sync2, q=_Q())
+    sg.App._vj_leave_entry(app2)                    # 循环槽位：跨段保持
+    time.sleep(0.05)
+    assert ctl2.sets == []
 
 
 def test_paused_slot_loop_revive():
@@ -533,6 +652,13 @@ class _ResetCtl:
         if not self.ok:
             self.last_error = "视频文件不存在：9.mp4"
         return self.ok
+    def show_default(self, guard_gen=None):
+        self.sets.append((mb.default_target(self.cfg), True))
+        if not self.ok:
+            self.last_error = "视频文件不存在：%s" % mb.default_target(self.cfg)
+        return self.ok
+    def media_state(self):
+        return "OBS_MEDIA_STATE_PLAYING"
     def stop_media(self):
         self.stops += 1
         if not self.stop_ok:
@@ -541,6 +667,8 @@ class _ResetCtl:
     def pause_media(self):
         self.pauses += 1
         return True
+    def loop_for(self, f):                          # 借真实现（只摸 self.cfg）
+        return obs_ctrl.ObsController.loop_for(self, f)
 
 
 def _wait(cond, sec=3.0):
@@ -550,6 +678,31 @@ def _wait(cond, sec=3.0):
             return True
         time.sleep(0.01)
     return False
+
+
+def test_vj_reset_stage_keeps_loop():
+    """回零清台不得打断循环背景：循环槽位在播时回零不清台、不换默认
+    （循环要保持到新的 VJ 信号；最后一首曲终后的回零同样）。"""
+    ctl = _ResetCtl({"videoLoops": {"3": True}, "videoDefault": "5"})
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("3.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    sg.App._vj_reset_stage(app)
+    time.sleep(0.1)
+    assert ctl.sets == [] and ctl.stops == 0
+    assert sync.video_state == "playing" and sync.current_video == "3.mp4"
+
+
+def test_vj_reset_stage_keeps_default():
+    """回落中的默认背景回零不动（已经是应保持的背景，不重复起播）。"""
+    ctl = _ResetCtl({"videoDefault": "5"})
+    sync = mb.TransportSync(ctl)
+    sync.fallback_start("5.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    sg.App._vj_reset_stage(app)
+    time.sleep(0.1)
+    assert ctl.sets == [] and ctl.stops == 0
+    assert sync._fallback_active is True and sync.current_video == "5.mp4"
 
 
 def test_vj_reset_stage_default():
@@ -566,6 +719,7 @@ def test_vj_reset_stage_default():
     assert ctl.stops == 0
     sync.on_clock()
     time.sleep(mb.CLOCK_TIMEOUT + 0.05)
+    sync.mark_entry_end()                           # 曲终自动停（规则3）
     sync.poll()                                     # 走带断流：回落豁免
     assert ctl.pauses == 0
 
@@ -2603,6 +2757,8 @@ def test_apply_obs_rename_converges_state():
         def __init__(self):
             self.blacks = 0
         def blackout(self):
+            self.blacks += 1
+        def converge_stopped(self):
             self.blacks += 1
 
     for ok, want in ((True, 1), (False, 0)):

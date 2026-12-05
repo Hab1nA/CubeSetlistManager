@@ -277,13 +277,18 @@ class ObsController:
         # 连接纪元标志：只在「断开→连上」跃迁时通知（全部断开路径都要复位，
         # 动作失败/探活失败/停用/循环异常漏复位=重连后投影不恢复，11-13 C2）
         self._connected_notified = False
-        # A/B 双源（无黑闪切换）：A=mediaInput、B=mediaInput+" B"，_active=
-        # 当前可见侧；_item_ids=输入名→(scene, sceneItemId)（连接期校准，
-        # 断链作废，值带 scene 防跨场景用旧 id）；_hidden_file=隐藏侧当前
-        # 待提交目标文件名（展示+提交校验）、_hidden_path=其绝对路径；
-        # _media_gen=媒体动作代际（熄屏/全停递增，作废在途提交：黑场后
-        # 旧事务不得重新上屏）
+        # 三源：A=mediaInput、B=mediaInput+" B"（触发视频的 A/B 换切对）、
+        # D=mediaInput+" 默认"（默认 VJ 专用源，常驻预载默认视频）。_active
+        # =当前可见源（A/B/D）；_last_video_side=最近一次在屏的 A/B 侧
+        # （D 在屏时 C2 预载选另一侧落点）；_default_loaded=D 上已装载的
+        # 默认视频绝对路径（规范化），None=无；_item_ids=输入名→(scene,
+        # sceneItemId)（连接期校准，断链作废，值带 scene 防跨场景用旧 id）；
+        # _hidden_file=隐藏视频侧当前待提交目标文件名（展示+提交校验）、
+        # _hidden_path=其绝对路径；_media_gen=媒体动作代际（熄屏/全停递增，
+        # 作废在途提交：黑场后旧事务不得重新上屏）
         self._active = "A"
+        self._last_video_side = "A"
+        self._default_loaded = None
         self._item_ids = {}
         self._hidden_file = None
         self._hidden_path = None
@@ -336,7 +341,7 @@ class ObsController:
             ws.request("TriggerMediaInputAction", {
                 "inputName": new_name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
-            self._swap(ws, new_name)
+            self._swap(ws, new_name, restart=True)
         return self._act(file_rel + ("（循环）" if loop else ""), do,
                          abort_ok=guard_gen is not None)
 
@@ -528,7 +533,10 @@ class ObsController:
                     return
                 if gen != self._media_gen:
                     raise _Abort()      # 等待期被全停/熄屏作废
-                self._active = "B" if new_name == self._b_name() else "A"
+                side = self._side_of(new_name)
+                self._active = side or "A"
+                if self._active in ("A", "B"):
+                    self._last_video_side = self._active
                 self._hidden_file = None
                 self._hidden_path = None
                 swapped[0] = True
@@ -628,38 +636,179 @@ class ObsController:
 
     def _sync_active_from_scene(self, ws):
         """按当前节目场景实况重校 _active（防切场景后旧记账把可见源当
-        隐藏侧）：仅一侧可见=认该侧；双显=按记账侧归一；双隐不动。"""
+        隐藏侧）：仅一侧可见=认该侧；多显=按记账侧归一（关其余）；全隐
+        不动。三源=A/B 触发视频 + D 默认源。"""
         scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
-        a = self.cfg.get("mediaInput", "舞台视频")
-        b = self._b_name()
+        names = {"A": self._a_name(), "B": self._b_name(),
+                 "D": self._d_name()}
         items = ws.request("GetSceneItemList", {"sceneName": scene})
         ena = {i["sourceName"]: i["sceneItemEnabled"]
-               for i in items["sceneItems"] if i["sourceName"] in (a, b)}
-        ea, eb = bool(ena.get(a)), bool(ena.get(b))
-        if ea and not eb:
-            self._active = "A"
-        elif eb and not ea:
-            self._active = "B"
-        elif ea and eb:
-            other = b if self._active == "A" else a
-            self._item_ids.pop(other, None)
-            ws.request("SetSceneItemEnabled", {
-                "sceneName": scene,
-                "sceneItemId": self._item_id(ws, scene, other),
-                "sceneItemEnabled": False})
+               for i in items["sceneItems"] if i["sourceName"] in names.values()}
+        vis = [s for s, n in names.items() if ena.get(n)]
+        if len(vis) == 1:
+            self._active = vis[0]
+            if vis[0] in ("A", "B"):
+                self._last_video_side = vis[0]
+        elif len(vis) > 1:
+            keep = self._active if self._active in vis else vis[0]
+            self._active = keep
+            if keep in ("A", "B"):
+                self._last_video_side = keep
+            for s in vis:
+                if s == keep:
+                    continue
+                other = names[s]
+                self._item_ids.pop(other, None)
+                ws.request("SetSceneItemEnabled", {
+                    "sceneName": scene,
+                    "sceneItemId": self._item_id(ws, scene, other),
+                    "sceneItemEnabled": False})
 
-    # ---- A/B 双源辅助 ----
+    # ---- 三源辅助 ----
+
+    def _a_name(self):
+        return self.cfg.get("mediaInput", "舞台视频")
 
     def _b_name(self):
-        return self.cfg.get("mediaInput", "舞台视频") + " B"
+        return self._a_name() + " B"
+
+    def _d_name(self):
+        return self._a_name() + " 默认"
+
+    def _name_of(self, side):
+        return {"A": self._a_name(), "B": self._b_name(),
+                "D": self._d_name()}[side]
+
+    def _side_of(self, name):
+        for s in ("A", "B", "D"):
+            if self._name_of(s) == name:
+                return s
+        return None
 
     def _active_name(self):
-        return self._b_name() if self._active == "B" else \
-            self.cfg.get("mediaInput", "舞台视频")
+        return self._name_of(self._active)
 
     def _hidden_name(self):
-        return self.cfg.get("mediaInput", "舞台视频") \
-            if self._active == "B" else self._b_name()
+        """C2 预载/下一段触发视频的落点：永远是 A/B 之一（D 留给默认
+        VJ，绝不占用）。D 在屏时用最近在屏视频侧的另一侧。"""
+        if self._active == "A":
+            return self._b_name()
+        if self._active == "B":
+            return self._a_name()
+        return self._b_name() if self._last_video_side == "A" else self._a_name()
+
+    def _default_path(self):
+        """cfg.videoDefault 槽位 → 默认视频绝对路径（与 midi_bridge.
+        default_target 同口径：槽位号 N → N.mp4，实际文件宽松匹配）。
+        未设/非法/31(熄屏位)=None。"""
+        d = str(self.cfg.get("videoDefault") or "").strip()
+        if not d.isdigit():
+            return None
+        n = int(d)
+        if not 1 <= n <= 30:
+            return None
+        return self._abs_path("%d.mp4" % n)
+
+    def _fill_side(self, ws, name, path):
+        """装载/清空一个媒体源，但不记 _hidden_file（不是 C2 待提交目标）。
+        默认源 D 常驻预载走这里；C2 目标仍走 _load_hidden。"""
+        ws.request("SetInputSettings", {
+            "inputName": name,
+            "inputSettings": {"local_file": path or "",
+                              "is_local_file": True,
+                              "looping": True,
+                              "restart_on_activate": True,
+                              "clear_on_media_end": True},
+            "overlay": True})
+
+    def _reconcile_default(self, ws):
+        """D 源（默认 VJ 专用源）内容维护：隐藏时按 cfg.videoDefault 装载
+        （或清空）；在屏时不动（屏上可能是被改档成循环的旧默认视频）。
+        幂等；换切/连接/改默认后调用=规则 7 的「时刻预载」。"""
+        if self._active == "D":
+            return
+        scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
+        name = self._d_name()
+        self._item_id(ws, scene, name)      # 确保源/场景项在场
+        path = self._default_path()
+        norm = os.path.normcase(os.path.abspath(path)) if path else None
+        if norm == self._default_loaded:
+            return
+        if norm is None and self._default_loaded is None:
+            return          # 从未装过默认：不必多发一次空写
+        self._fill_side(ws, name, path)
+        self._default_loaded = norm
+        if norm is None and str(self.cfg.get("videoDefault") or "").strip():
+            self.last_error = ("默认 VJ 文件不存在：%s"
+                               % self.cfg.get("videoDefault"))
+
+    def _show_default_locked(self, ws, guard_gen=None):
+        """默认 VJ 上屏（调用方持 _act 锁）：D 源已预载则只换可见性；
+        未预载/配置已变则先装载；已在屏=从头 RESTART（回零语义）。"""
+        if guard_gen is not None and guard_gen != self._media_gen:
+            raise _Abort()
+        path = self._default_path()
+        if path is None:
+            raise ObsError("未配置默认 VJ（视频页设「默认回落」）")
+        self._sync_active_from_scene(ws)
+        scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
+        name = self._d_name()
+        self._item_id(ws, scene, name)
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm != self._default_loaded:
+            self._fill_side(ws, name, path)
+            self._default_loaded = norm
+        # 按场景实况判在屏（黑场全隐后 _active 记账仍是旧值，不能信）
+        vis = next((i["sceneItemEnabled"] for i in
+                    ws.request("GetSceneItemList",
+                               {"sceneName": scene})["sceneItems"]
+                    if i["sourceName"] == name), False)
+        if vis:
+            ws.request("TriggerMediaInputAction", {
+                "inputName": name,
+                "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
+        else:
+            self._swap(ws, name, restart=True)
+
+    def show_default(self, guard_gen=None):
+        """把默认 VJ 切上屏（规则 2/6/7/8）：D 源常驻预载，换切无装载
+        空窗。guard_gen=媒体代际守卫（回落用：黑场后迟到的回落作废）。"""
+        return self._act("默认 VJ", lambda ws: self._show_default_locked(
+            ws, guard_gen), abort_ok=guard_gen is not None)
+
+    def refresh_default(self):
+        """默认配置变更后的 D 源预载刷新（隐藏时装载/清空；在屏不动——
+        在屏的切换由 show_default 负责）。"""
+        return self._act("默认 VJ 预载",
+                         lambda ws: self._reconcile_default(ws))
+
+    def ensure_default_visible(self):
+        """规则 1：屏幕（可见源）上没有在播/暂停视频时补默认 VJ（启动/
+        重连）。已有在播视频（含循环/默认）不动；显式黑场由调用方先挡。
+        返回 True=本次把默认上了屏。"""
+        if self._default_path() is None:
+            return False
+        shown = [False]
+
+        def do(ws):
+            self._sync_active_from_scene(ws)
+            name, f, ms = self._active_name(), "", None
+            try:
+                st = ws.request("GetInputSettings", {"inputName": name})
+                f = (st.get("inputSettings") or {}).get("local_file") or ""
+                if f:
+                    ms = ws.request("GetMediaInputStatus", {
+                        "inputName": name}).get("mediaState")
+            except (ObsError, OSError):
+                pass
+            if f and ms in ("OBS_MEDIA_STATE_PLAYING",
+                            "OBS_MEDIA_STATE_PAUSED"):
+                return              # 屏上有视频（含循环）：不抢
+            self._show_default_locked(ws)
+            shown[0] = True
+
+        self._act("补默认 VJ", do)
+        return shown[0]
 
     def _load_hidden(self, ws, name, path, loop):
         """装载（或清空）隐藏侧文件。OBS 上游语义（obs-ffmpeg-source.c）：
@@ -681,7 +830,7 @@ class ObsController:
         # 重载即失效就绪缓存：残留态（上一文件的 ENDED/游标>0）不得误报
         self._ready_cache = (0.0, None, False)
 
-    def _swap(self, ws, new_name):
+    def _swap(self, ws, new_name, restart=False):
         """可见性换切到 new_name：先开新侧（旧侧还压着画面，装载/起播都
         不可见），等新侧 PLAYING 再关旧侧——装载期旧画面持续在屏，无空窗。
         开新侧即翻活动侧记账：断链恰在换切半途（新侧已开旧侧未关）时，
@@ -697,7 +846,16 @@ class ObsController:
         ws.request("SetSceneItemEnabled", {
             "sceneName": scene, "sceneItemId": new_id,
             "sceneItemEnabled": True})
-        self._active = "B" if new_name == self._b_name() else "A"
+        if restart:
+            # 显式起播：restart_on_activate 对「被 STOP 过」的出屏源不可靠
+            # （真机 12-05：黑场后重新显示停留 STOPPED），开可见后补一发
+            ws.request("TriggerMediaInputAction", {
+                "inputName": new_name,
+                "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
+        side = self._side_of(new_name)
+        self._active = side or "A"
+        if self._active in ("A", "B"):
+            self._last_video_side = self._active
         # 换侧后隐藏侧=旧视频文件，不是用户预载意图的落点；预载态展示
         # 归零（触发路径不依赖此记账——SetInputSettings 幂等装载）
         self._hidden_file = None
@@ -707,6 +865,10 @@ class ObsController:
             ws.request("SetSceneItemEnabled", {
                 "sceneName": scene, "sceneItemId": old_id,
                 "sceneItemEnabled": False})
+            if old_name == self._d_name():
+                # 默认源被换下（现在隐藏）：按当前配置恢复默认预载，
+                # 保证下一次切默认仍是预载换切（规则 7）
+                self._reconcile_default(ws)
 
     def _wait_playing(self, ws, name, timeout=2.0):
         """等新侧真正起播（装载+解码开）再关旧侧；拿不到 PLAYING（超时/
@@ -820,13 +982,12 @@ class ObsController:
                 "inputSettings": {"looping": bool(on)}, "overlay": True})
         return self._act("循环%s" % ("开" if on else "关"), do)
 
-    def _stop_and_forget(self, ws):
-        """停双侧媒体源并清空其文件。OBS 媒体源只要存着文件，随场景激活
-        就会自动播（没有「启动不自动播放」开关），忘掉文件才能根治下次
-        启动自动续播上次的视频；B 侧虽隐藏，残文件会在下次 swap 开可见时
-        自动播——双侧都清。"""
-        for name in (self.cfg.get("mediaInput", "舞台视频"),
-                     self._b_name()):
+    def _stop_and_forget(self, ws, clear_default=False):
+        """熄屏/退出：停 A/B/D 三源并隐藏三个场景项（真黑，规则 4）。
+        A/B 文件一律清空（媒体源存着文件会随场景激活自动播）；默认源 D
+        默认**保留预载**（规则 7：回零/回落切默认仍是瞬时换切），只有退出
+        （clear_default=True）才清空，根治下次 OBS 启动续播。"""
+        for name in (self._a_name(), self._b_name()):
             ws.request("SetInputSettings", {
                 "inputName": name,
                 "inputSettings": {"local_file": "", "is_local_file": True},
@@ -834,13 +995,33 @@ class ObsController:
             ws.request("TriggerMediaInputAction", {
                 "inputName": name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"})
+        d = self._d_name()
+        ws.request("TriggerMediaInputAction", {
+            "inputName": d,
+            "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"})
+        if clear_default:
+            ws.request("SetInputSettings", {
+                "inputName": d,
+                "inputSettings": {"local_file": "", "is_local_file": True},
+                "overlay": True})
+            self._default_loaded = None
+        scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
+        for name in (self._a_name(), self._b_name(), d):
+            try:
+                ws.request("SetSceneItemEnabled", {
+                    "sceneName": scene,
+                    "sceneItemId": self._item_id(ws, scene, name),
+                    "sceneItemEnabled": False})
+            except (ObsError, OSError):
+                pass
         self._hidden_file = None
         self._hidden_path = None
         self._media_gen += 1      # 作废在途预载提交：黑场后不得复活
 
-    def stop_media(self):
-        """熄屏：停掉双侧媒体源并忘掉文件（显示空/黑，OBS 下次启动不续播）。"""
-        return self._act("熄屏", self._stop_and_forget)
+    def stop_media(self, clear_default=False):
+        """熄屏：停三源并隐藏（真黑）；默认源保留预载，退出时清空。"""
+        return self._act("熄屏", lambda ws: self._stop_and_forget(
+            ws, clear_default))
 
     def pause_media(self):
         """暂停媒体源（画面定格在当前位置；只动可见侧）。"""
@@ -865,8 +1046,7 @@ class ObsController:
         # 同口径——原缺省 False 使「从未保存过 OBS 设置」的运行态与勾选态
         # 相反（UI 显示静音、实际每轮连接强写不静音+开监听）
         mute = bool(self.cfg.get("vjMute", True))
-        for name in (self.cfg.get("mediaInput", "舞台视频"),
-                     self._b_name()):
+        for name in (self._a_name(), self._b_name(), self._d_name()):
             ws.request("SetInputMute", {"inputName": name,
                                         "inputMuted": mute})
             ws.request("SetInputAudioMonitorType", {
@@ -880,31 +1060,46 @@ class ObsController:
         return self._act("VJ静音", self._set_mute)
 
     def _ensure_media_input(self, ws):
-        """OBS 里缺配置的媒体源（A/B 双侧）时在当前活动场景自动补建（等比
-        铺满画布），连接后即可用，无需手动摆源；并按 OBS 实况校准活动侧：
-        单侧可见=认该侧；双显（断链断在换切半途）=按记账侧归一——_swap
-        开新侧即翻账，记账侧=换切意图的落点侧，关掉另一侧；双侧隐藏只记
-        账不动可见性——首次 swap 自会摆正。预载记账也按 OBS 实况对账
-        （OBS 重启=源重建为空，防 UI 假显「已预载」）。幂等。"""
+        """OBS 里缺媒体源（A/B 触发视频对 + D 默认源）时在当前活动场景
+        自动补建（等比铺满画布），连接后即可用，无需手动摆源；并按 OBS
+        实况校准活动侧：单侧可见=认该侧；多显（断链断在换切半途）=按记账
+        侧归一——_swap 开新侧即翻账，记账侧=换切意图的落点侧，关掉其余；
+        全隐只记账不动可见性。默认源内容按 cfg 对账（规则 7 常驻预载）。
+        预载记账也按 OBS 实况对账（OBS 重启=源重建为空，防 UI 假显「已
+        预载」）。幂等。"""
         scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
-        a = self.cfg.get("mediaInput", "舞台视频")
-        ids = {a: (scene, self._ensure_side(ws, scene, a)),
-               self._b_name(): (scene,
-                                self._ensure_side(ws, scene, self._b_name()))}
+        ids = {self._a_name(): (scene, self._ensure_side(
+                   ws, scene, self._a_name())),
+               self._b_name(): (scene, self._ensure_side(
+                   ws, scene, self._b_name())),
+               self._d_name(): (scene, self._ensure_side(
+                   ws, scene, self._d_name()))}
         self._item_ids = ids
         items = ws.request("GetSceneItemList", {"sceneName": scene})
         ena = {i["sourceName"]: i["sceneItemEnabled"]
                for i in items["sceneItems"] if i["sourceName"] in ids}
-        ena_a, ena_b = bool(ena.get(a)), bool(ena.get(self._b_name()))
-        if ena_a and not ena_b:
-            self._active = "A"
-        elif ena_b and not ena_a:
-            self._active = "B"
-        elif ena_a and ena_b:
-            other = self._b_name() if self._active == "A" else a
-            ws.request("SetSceneItemEnabled", {
-                "sceneName": scene, "sceneItemId": ids[other][1],
-                "sceneItemEnabled": False})
+        names = {"A": self._a_name(), "B": self._b_name(),
+                 "D": self._d_name()}
+        vis = [s for s, n in names.items() if ena.get(n)]
+        if len(vis) == 1:
+            self._active = vis[0]
+            if vis[0] in ("A", "B"):
+                self._last_video_side = vis[0]
+        elif len(vis) > 1:
+            keep = self._active if self._active in vis else vis[0]
+            self._active = keep
+            if keep in ("A", "B"):
+                self._last_video_side = keep
+            for s in vis:
+                if s != keep:
+                    ws.request("SetSceneItemEnabled", {
+                        "sceneName": scene,
+                        "sceneItemId": ids[names[s]][1],
+                        "sceneItemEnabled": False})
+        try:
+            self._reconcile_default(ws)     # D 隐藏时装载/清空默认视频
+        except (ObsError, OSError) as e:
+            self.last_error = "默认 VJ 预载失败：%s" % e
         try:
             st = ws.request("GetInputSettings", {
                 "inputName": self._hidden_name()})
@@ -923,14 +1118,14 @@ class ObsController:
 
     def retire_names(self, old_a):
         """mediaInput 改名后的旧源对清理（设置保存链调用，工作线程执行）：
-        旧 A/旧 B 输入连同场景项删除——留着会在场景里成为孤儿源（B 侧若
-        手动开过可见性还会叠画）。删除后就地重跑连接校准补建新名源对并
-        摆正可见性——连接校准只在重连时自动跑，此处不补建的话改名后首次
-        媒体动作会对不存在的输入报错断链（审计 P1-1）。"""
+        旧 A/旧 B/旧默认源输入连同场景项删除——留着会在场景里成为孤儿源。
+        删除后就地重跑连接校准补建新名三源并摆正可见性——连接校准只在
+        重连时自动跑，此处不补建的话改名后首次媒体动作会对不存在的输入
+        报错断链（审计 P1-1）。"""
         if not old_a:
             return
         def do(ws):
-            for name in (old_a, old_a + " B"):
+            for name in (old_a, old_a + " B", old_a + " 默认"):
                 try:
                     ws.request("GetInputSettings", {"inputName": name})
                 except (ObsError, OSError):
@@ -953,8 +1148,9 @@ class ObsController:
                 self._item_ids.pop(name, None)
             self._hidden_file = None
             self._hidden_path = None
+            self._default_loaded = None     # D 源已删：预载记账作废
             self._media_gen += 1      # 名字已换：在途提交作废
-            self._ensure_media_input(ws)           # 就地补建新名源对
+            self._ensure_media_input(ws)           # 就地补建新名三源
         return self._act("清理旧媒体源", do)
 
     def media_state(self):
