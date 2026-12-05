@@ -2751,7 +2751,8 @@ function refreshEndBeh() {
     $("#dt-end-delay").value = v.slice(6);
     wrap.hidden = false;
   } else {
-    sel.value = v;              // "stop"=显式播完停止；""=默认过渡
+    sel.value = v || "stop";    // 未设=播完停止（默认）
+    if (!sel.value) sel.value = "stop";   // 未知/毒化值回落默认
     $("#dt-end-delay").value = "";
     wrap.hidden = true;
   }
@@ -2760,11 +2761,10 @@ function refreshEndBeh() {
 $("#dt-end-sel").addEventListener("change", () => {
   const sel = $("#dt-end-sel");
   // 队尾条目无下一行可推进：推进行为即时报错驳回（0.17.0 原闸恢复
-  // ——逐行语义下末位=列表最后一行）；显式「播完停止」不是推进，放行
+  // ——逐行语义下末位=列表最后一行）；「播完停止」放行
   const rows = (plCache && plCache.pl) || [];
   const lastRow = rows.length ? rows[rows.length - 1] : null;
-  if (lastRow && lastRow.key === selRowKey && sel.value !== ""
-      && sel.value !== "stop") {
+  if (lastRow && lastRow.key === selRowKey && sel.value !== "stop") {
     toast("已是播放列表末尾，仅可播完停止", "err");
     sel.value = endBehPrev;
   } else {

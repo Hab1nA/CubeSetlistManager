@@ -1787,7 +1787,7 @@ class App:
         迟到的 finish 不得把旧指针/槽位写回）；seq=发布时的延迟起播代际
         （全停/新切换递增后，收尾的 resume 不起播）。
         停止键失焦偶发失败仅记日志——GOTO 在播放中落地光标仍会跳，自愈。"""
-        # 已停态不发停止（_point_play 同款守卫）：段间链进到达时走带已停，
+        # 已停态不发停止（_point_play 同款守卫）：显式链进行为到达时走带已停，
         # S1 停止键是开关——停了再停反起播，从旧光标位续播空档素材。
         # was_live 由 _switch 在 watch.reset 之前采样传入
         if was_live:
@@ -3544,8 +3544,7 @@ class App:
         if op == "setend":
             # 播完行为逐行独立（0.17.0 原语义恢复）：按键套用该键的全部
             # 条目位（应用层禁同键重复；导入文件含同键多位时逐位可异、
-            # 编辑面按键表达），空 beh=清除回默认（""=下一行同歌链进、
-            # 跨歌停止）。队尾拦截：末位条目无下一行可推进，推进行为驳回
+            # 编辑面按键表达），空 beh=清除回默认（""=播完停止，默认）。队尾拦截：末位条目无下一行可推进，推进行为驳回
             beh = str(payload.get("beh") or "")
             if beh and not advance.valid_end_beh(beh):
                 return "未知播完行为：%s" % beh
@@ -3664,7 +3663,7 @@ class App:
             if key in self.pl_keys:
                 return "已在播放列表里"
             self.pl_keys.append(key)
-            self.end_beh.append("")      # 新条目默认（""=默认过渡），行为卡再定
+            self.end_beh.append("")      # 新条目默认（""=播完停止），行为卡再定
         else:
             try:
                 i = self.pl_keys.index(key)
@@ -3890,9 +3889,8 @@ class App:
     def _advance(self):
         """播完推进出口（AdvanceWatch 资格闩闭合后调用）：按当前条目自身的
         播完行为分发——每行=一个独立条目，行值管辖「本行播完→下一行」的
-        过渡，显式 stop/next/playnext/delay 在任意行生效（段中 stop=停在
-        段间空档不再链进；next=切下一行不起播）。未定义行为（""）沿用
-        0.17.0 默认：下一行同歌（段间）→ 链进接播；跨歌/表尾 → 播完停止。"""
+        过渡：默认（未设/非法）=播完停止；显式 stop=停止、next=切下一行
+        不起播、playnext=切并起播、delay=切+延迟起播。"""
         if self.sync is not None:
             self.sync.mark_entry_end()   # 曲终窗口：循环背景不暂停（规则3）
         # 规则2：一遍停视频不得跨条目续播——条目结束即让位默认 VJ（含
@@ -3910,15 +3908,6 @@ class App:
                if self.cur is not None
                and 0 <= self.cur < len(self.end_beh) else "")
         kind, delay = advance.parse_end_beh(beh or None)
-        if kind == "follow":
-            nxt = self.pl_keys[i] if i < len(self.pl_keys) else None
-            nxt_e = self._resolve_entry(nxt) if nxt else None
-            song_end = nxt_e is None \
-                or (e is None or nxt_e["lib_key"] != e["lib_key"])
-            if not song_end:
-                self._switch(i, "自动", play_after=True)
-                return
-            kind = "stop"
         if kind == "stop":
             self.q.put("《%s》播完停止：按条目播完行为"
                        % (e["display"] if e else "未知条目"))

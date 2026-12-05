@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """播完行为（endBeh，与播放列表逐位平行，逐行独立）：解析、playlist.json
 endBeh 段存取往返（新列表/旧字典格式）、/plcmd setend 逐行套用+队尾拦截、
-运行时行为优先分发（显式值任意行生效、""=段间链进/跨歌停止默认）。
+运行时行为分发（默认/未设=播完停止，显式 stop/next/playnext/delay 生效）。
 fake app 走真实 App 方法（unbound 调用，同 test_webapp._pl_app 模式）。"""
 import types
 
@@ -10,21 +10,22 @@ import setlist_gui as sg
 
 
 def test_parse_end_beh():
-    assert advance.parse_end_beh("") == ("follow", 0.0)
-    assert advance.parse_end_beh(None) == ("follow", 0.0)
+    assert advance.parse_end_beh("") == ("stop", 0.0)      # 默认播完停止
+    assert advance.parse_end_beh(None) == ("stop", 0.0)
     assert advance.parse_end_beh("stop") == ("stop", 0.0)
     assert advance.parse_end_beh("next") == ("next", 0.0)
     assert advance.parse_end_beh("playnext") == ("playnext", 0.0)
     assert advance.parse_end_beh("delay:30") == ("delay", 30.0)
     assert advance.parse_end_beh("delay:0") == ("delay", 0.0)
     assert advance.parse_end_beh("delay:1.5") == ("delay", 1.5)
-    assert advance.parse_end_beh("delay:abc") == ("follow", 0.0)
-    assert advance.parse_end_beh("delay:") == ("follow", 0.0)
+    assert advance.parse_end_beh("delay:abc") == ("stop", 0.0)
+    assert advance.parse_end_beh("delay:") == ("stop", 0.0)
     assert advance.parse_end_beh("delay:99999") == ("delay", 86400.0)
-    assert advance.parse_end_beh("junk") == ("follow", 0.0)
+    assert advance.parse_end_beh("junk") == ("stop", 0.0)
     assert advance.valid_end_beh("") is True
     assert advance.valid_end_beh("stop") is True
     assert advance.valid_end_beh("delay:abc") is False
+    assert advance.valid_end_beh("delay:") is False
     assert advance.valid_end_beh("junk") is False
 
 
@@ -205,7 +206,7 @@ def test_plcmd_struct_slots_carry():
                               {"from": 1, "to": 2, "key": "pt:A#2"}) is None
     assert app.pl_keys == ["pt:A#1", "B", "pt:A#2"]
     assert app.end_beh == ["", "", "next"]
-    # add 追加新行=""（默认过渡）
+    # add 追加新行=""（播完停止）
     app = _plcmd_app(["pt:A#1", "pt:A#2", "B"], ["", "next", ""])
     assert sg.App._pl_cmd_web(app, "add", "pt:A#3") is None
     assert app.pl_keys == ["pt:A#1", "pt:A#2", "B", "pt:A#3"]
@@ -258,20 +259,20 @@ class _Log(list):
 
 
 def test_advance_song_end_semantics():
-    """运行时行为优先分发：显式值任意行生效；""=默认过渡（下一行同歌
-    链进接播、跨歌/表尾停止）。段中显式 stop=停在段间不再链进。"""
+    """运行时行为分发：默认（未设）与显式 stop 都是播完停止；段间/跨歌/
+    列表尾同口径，要推进必须显式选 next/playnext/delay。"""
     app = _advance_app({"pt:A#1": "A", "pt:A#2": "A", "B": "B"},
                        ["pt:A#1", "pt:A#2", "B"], cur=0,
                        end_beh=["", "stop", ""])
     sg.App._advance(app)
-    assert app.switches == [(1, True)]          # 段间 ""：默认链进接播
+    assert app.switches == []                   # 未设=播完停止，不链进
     assert app.left == [1]                      # 规则2：条目结束即让位默认
+    assert any("播完停止" in m for m in app.logs)
     app.cur = 1
     app.switches = []                           # 清第一段记录：只看本次推进
     sg.App._advance(app)
-    assert app.switches == []                   # 段中显式 stop：停，不链进
-    assert any("播完停止" in m for m in app.logs)
-    # 未定义行为 + 跨歌：播完停止
+    assert app.switches == []                   # 显式 stop：停，不链进
+    # 跨歌/列表尾默认同样停止
     app2 = _advance_app({"A": "A", "B": "B"}, ["A", "B"], cur=0)
     sg.App._advance(app2)
     assert app2.switches == [] and any("播完停止" in m for m in app2.logs)

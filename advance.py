@@ -2,7 +2,8 @@
 """工程播完自动推进：跟随 MTC 时码绝对位置，到点由程序接管：
   ① 位置到达工程时长（仍播放中）→ 主动发停止键（实测 Cubase 播到头
      不会自己停，本程序必须接管；停止键 3 秒重试，至多 3 次）；
-  ② 停止生效、时码断流 → 触发 on_finished（由 GUI 切下一首）。
+  ② 停止生效、时码断流 → 触发 on_finished（由 GUI 按条目播完行为分发，
+     默认播完停止）。
 判定量 = 时码位置 − 左定位条（与工程时长同坐标系：时长 = 右−左定位条）。
 位置由 mtc.Decoder 解码（四分之一帧装配 / 全帧），回调只记「最后位置+时戳」
 ——QF 四分之一帧是唯一播放证据；全帧（停止/定位态补发）只更新位置不动
@@ -185,24 +186,32 @@ END_BEH_MAX_DELAY = 86400.0    # 延迟播放秒数上限（24h）：防手滑�
 
 
 def parse_end_beh(v):
-    """存储值 → (kind, delay)。kind ∈ follow/stop/next/playnext/delay；
-    空/非法=follow（调用方映射为播完停止：未定义行为一律播完停止）。
+    """存储值 → (kind, delay)。kind ∈ stop/next/playnext/delay；
+    空/非法=stop（默认播完停止，2026-12-06 用户定案）。
     delay=延迟播放秒数（钳 0-86400），仅 delay 有值。"""
     if not v:
-        return ("follow", 0.0)
+        return ("stop", 0.0)
     if v in ("stop", "next", "playnext"):
         return (v, 0.0)
     if v.startswith("delay:"):
         try:
             n = float(v[6:])
         except ValueError:
-            return ("follow", 0.0)
+            return ("stop", 0.0)
         return ("delay", min(END_BEH_MAX_DELAY, max(0.0, n)))
-    return ("follow", 0.0)
+    return ("stop", 0.0)
 
 
 def valid_end_beh(v):
-    """非空值必须是可解析的显式行为（""=清除=合法）。"""
+    """非空值必须是可解析的显式行为（""=清除=合法，默认播完停止）。"""
     if not v:
         return True
-    return parse_end_beh(v)[0] != "follow"
+    if v in ("stop", "next", "playnext"):
+        return True
+    if v.startswith("delay:"):
+        try:
+            float(v[6:])
+            return True
+        except ValueError:
+            return False
+    return False
