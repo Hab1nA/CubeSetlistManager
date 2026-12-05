@@ -259,3 +259,180 @@ def test_cue_not_blocked_by_slow_preload(fake):
     assert "/api/room/cue" in path
     assert t1 - t0 < 0.5                  # 不等预载释放
     release.set()
+
+
+def test_score_only_opens_turn_midi_without_web_remote():
+    """只启用谱面服务器（移动端遥控关闭）时翻谱口必须照开：启动音符经
+    该口到达，否则 D2 永远收不到（真机 12-04 配置实证）。"""
+    try:
+        import web_remote
+    except Exception as e:              # 非 Windows：winmm 不可用
+        pytest.skip("web_remote 不可导入：%r" % (e,))
+
+    wr = web_remote.WebRemote.__new__(web_remote.WebRemote)
+    wr.enabled = False
+    wr.app = type("A", (), {"score_server":
+                            type("S", (), {"active": True})()})()
+    wr.midi_port = None
+    wr.midi_hint = "Score Automation"
+    calls = []
+    wr._stop_server = lambda: calls.append("stop_server")
+    wr._stop_midi = lambda: calls.append("stop_midi")
+    wr._hotspot_off = lambda: calls.append("hotspot_off")
+    wr._report = lambda m: calls.append(m)
+    wr._start_midi = lambda: calls.append("start_midi")
+    wr._rebuild()
+    assert calls.count("start_midi") == 1   # 开头护口一次，正常路径幂等
+    assert any("谱面服务器单独监听翻谱口" in c
+               for c in calls if isinstance(c, str))
+
+    # 遥控关闭 + 谱面服务器关闭：整组停用，不开口
+    wr.app.score_server.active = False
+    calls.clear()
+    wr._rebuild()
+    assert "start_midi" not in calls
+
+    # 自愈门同口径：遥控关闭但谱面服务器在，重开逻辑必须放行
+    assert wr._midi_needed() is False
+    wr.app.score_server.active = True
+    assert wr._midi_needed() is True
+
+
+def test_sync_midi_follows_score_toggle():
+    """设置页热启用/停用谱面服务器时只动 MIDI 口（不重建网络服务）。"""
+    try:
+        import web_remote
+    except Exception as e:
+        pytest.skip("web_remote 不可导入：%r" % (e,))
+
+    wr = web_remote.WebRemote.__new__(web_remote.WebRemote)
+    wr.enabled = False
+    wr.midi_hint = "Score Automation"
+    wr.midi_port = None
+    wr._lock = threading.Lock()
+    wr.app = type("A", (), {"score_server":
+                            type("S", (), {"active": False})()})()
+    calls = []
+    wr._start_midi = lambda: calls.append("start")
+    wr._stop_midi = lambda: calls.append("stop")
+    wr._report = lambda m: calls.append(m)
+
+    wr.sync_midi()                      # 停用态：什么都不动
+    assert calls == []
+    wr.app.score_server.active = True
+    wr.sync_midi()                      # 启用：补开
+    assert calls == ["start"]
+    wr.midi_port = object()             # 模拟已打开
+    calls.clear()
+    wr.sync_midi()                      # 已开：幂等
+    assert calls == []
+    wr.app.score_server.active = False
+    wr.sync_midi()                      # 停用：收口
+    assert calls[0] == "stop"
+
+
+def test_rebuild_network_failure_still_keeps_turn_midi(monkeypatch):
+    """LAN 无可用网卡等网络早退路径仍要开翻谱口：谱面服务器的 D2 只有
+    这一个入口，网络问题不该连坐（审查 P2，真机 12-04 13:01 有 5 秒真空）。"""
+    try:
+        import web_remote
+    except Exception as e:
+        pytest.skip("web_remote 不可导入：%r" % (e,))
+
+    wr = web_remote.WebRemote.__new__(web_remote.WebRemote)
+    wr.enabled = True
+    wr.mode = "lan"
+    wr.lan_ip = ""
+    wr.midi_hint = "Score Automation"
+    wr.midi_port = None
+    wr._lock = threading.Lock()
+    wr.app = type("A", (), {"score_server":
+                            type("S", (), {"active": False})()})()
+    calls = []
+    wr._stop_server = lambda: calls.append("stop_server")
+    wr._stop_midi = lambda: calls.append("stop_midi")
+    wr._hotspot_off = lambda: calls.append("hotspot_off")
+    wr._report = lambda m: calls.append(m)
+    wr._start_midi = lambda: calls.append("start_midi")
+    monkeypatch.setattr(web_remote.hotspot, "lan_ips", lambda: [])
+    wr._rebuild()
+    assert "start_midi" in calls
+    assert any(isinstance(c, str) and "翻谱口独立监听" in c for c in calls)
+
+
+def test_reopen_midi_closes_when_neither_switch_needs_it():
+    """sync_midi 抢锁让路时「停口」意图会丢：10s 自愈轮必须收口，
+    否则两个开关都关了 hub 仍向已配对设备推 48/49/72-81（审查 P2）。"""
+    try:
+        import web_remote
+    except Exception as e:
+        pytest.skip("web_remote 不可导入：%r" % (e,))
+
+    wr = web_remote.WebRemote.__new__(web_remote.WebRemote)
+    wr.enabled = False
+    wr.midi_hint = "Score Automation"
+    wr.midi_port = object()
+    wr.hub = object()
+    wr._lock = threading.Lock()
+    wr.app = type("A", (), {"score_server":
+                            type("S", (), {"active": False})()})()
+    calls = []
+    wr._stop_midi = lambda: calls.append("stop")   # 真实实现会置 None+关 hub
+    wr._report = lambda m: calls.append(m)
+    assert wr.try_reopen_midi() is False
+    assert calls[0] == "stop"
+
+
+def test_apply_score_syncs_turn_midi(monkeypatch):
+    """热应用接线：保存设置后必须调用 web.sync_midi（删掉该调用则启用
+    谱面服务器后 D2 仍收不到；审查指出原测试假覆盖）。"""
+    import types
+    import setlist_gui
+
+    s = ss.ScoreServer({"enabled": True, "url": "http://127.0.0.1:9"},
+                       lambda m: None)
+    sync = []
+    app = types.SimpleNamespace(
+        score_server=s,
+        web=types.SimpleNamespace(sync_midi=lambda: sync.append(1)),
+        q=types.SimpleNamespace(put=lambda m: None),
+        cur=None, pl_keys=[], _resolve_entry=lambda k: None)
+    monkeypatch.setattr(setlist_gui, "_load_config",
+                        lambda: {"scoreServer": {
+                            "enabled": True, "url": "http://127.0.0.1:9"}})
+
+    class T:
+        def __init__(self, target=None, args=(), **kw):
+            self.t = target
+
+        def start(self):
+            self.t()
+
+    monkeypatch.setattr(setlist_gui.threading, "Thread", T)
+    setlist_gui.App._apply_score(app)
+    assert sync == [1]
+
+
+def test_score_only_does_not_create_turn_hub(monkeypatch):
+    """遥控关闭（只开谱面服务器）时翻谱口只接启动音符：不建 hub、不向
+    已配对设备推 48/49/72-81（复审 P2：修复引入的翻页推送回归）。"""
+    try:
+        import web_remote
+    except Exception as e:
+        pytest.skip("web_remote 不可导入：%r" % (e,))
+
+    wr = web_remote.WebRemote.__new__(web_remote.WebRemote)
+    wr.enabled = False
+    wr.midi_hint = "Score Automation"
+    wr.midi_port = None
+    wr.hub = None
+    wr._lock = threading.Lock()
+    wr.app = type("A", (), {"score_server":
+                            type("S", (), {"active": True})()})()
+    wr._report = lambda m: None
+    monkeypatch.setattr(
+        web_remote.kbd_auto, "RawMidiIn",
+        lambda hint, cb: type("P", (), {"name": hint, "dead": False})())
+    wr._start_midi()
+    assert wr.midi_port is not None
+    assert wr.hub is None        # 不建 hub → 翻页音符无消费者

@@ -375,7 +375,7 @@ def test_switch_done_resets_before_goto(monkeypatch):
     app._goto_send = lambda start, label: order.append(("goto", start))
     app._reseed_landed = lambda pos: None
     app.mtc = None
-    app._finish_switch_common = lambda entry, play_after: None
+    app._finish_switch_common = lambda entry, play_after, seq=None: None
     app._switch_key = "a"
     app._play_after_switch = False
     ents = {"a": {"path": "/p2", "song_name": "S", "point": None,
@@ -432,6 +432,8 @@ def _adopt_app():
                                       set_duration=lambda d, left=None: None)
     app.loaded = []
     app._adopted_load = lambda k, gen: app.loaded.append(k)
+    app._adopt_entry = lambda i, k, e: \
+        sg.App._adopt_entry(app, i, k, e)
     return app
 
 

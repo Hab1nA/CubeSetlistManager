@@ -2524,6 +2524,25 @@ class WebRemote:
     def _report(self, msg):
         self.app.q.put(msg)
 
+    def _score_midi(self):
+        """谱面服务器是否需要翻谱口：它没有自己的 MIDI 输入，启动音符经
+        本模块的翻谱口到达（score_server.py 信号链）。启用态独立于「移动
+        端遥控」总开关——只开谱面服务器是合法配置。"""
+        ss = getattr(self.app, "score_server", None)
+        return ss is not None and bool(getattr(ss, "active", False))
+
+    def _midi_needed(self):
+        return self.enabled or self._score_midi()
+
+    def _start_midi_only(self, why):
+        """网络服务起不来/未就绪时仍保住翻谱口：谱面服务器的启动音符与
+        翻谱命令都只有这一个 MIDI 入口，网络问题不该连坐（真机 12-04
+        13:01 LAN 多网卡早退后 5 秒静默真空）。"""
+        if self._midi_needed():
+            self._report("%s：翻谱口独立监听" % why)
+            if self.midi_port is None:
+                self._start_midi()
+
     def _persist(self):
         # 注册表变更来自 HTTP 线程：回 Tk 主线程写 config（保证单写者）
         self.app.calls.put(self.app._persist_web_remote)
@@ -2557,9 +2576,15 @@ class WebRemote:
     def _rebuild(self):
         self._stop_server()
         self._stop_midi()
+        # 网络探测/热点开关是几十秒的 PowerShell 级慢操作（热点 60s/关
+        # 热点 30s）：翻谱口先护住再动网络，探测期间 D2 照样能进来；正常
+        # 路径后面的 _start_midi 幂等确认
+        if self._midi_needed():
+            self._start_midi()
         if not self.enabled:
             self._hotspot_off()
-            self._report("移动端遥控已停用")
+            self._report("移动端遥控已停用：谱面服务器单独监听翻谱口"
+                         if self._midi_needed() else "移动端遥控已停用")
             return
         if self.mode == "lan":
             self._rebuild_lan()
@@ -2568,6 +2593,7 @@ class WebRemote:
         st = hotspot.ensure_on()
         if not st.get("ok"):
             self._report("移动端遥控不可用：%s" % st.get("err", "未知错误"))
+            self._start_midi_only("网络服务不可用")
             return
         self.hotspot_owner = not st.get("was_on", False)
         ip = st.get("ip")
@@ -2576,6 +2602,7 @@ class WebRemote:
             "，本机 IP %s" % ip if ip else "，未取到本机热点 IP"))
         if not ip:
             self._report("网页服务未启动：没有热点网卡 IP")
+            self._start_midi_only("网络服务不可用")
             return
         self._start_server(ip)
         self._start_midi()
@@ -2601,10 +2628,12 @@ class WebRemote:
                              "在设置页「服务网卡」指定一个"
                              % "、".join("%s %s" % (name, i)
                                          for i, name in infos))
+                self._start_midi_only("网络服务未就绪")
                 return
             else:
                 self._report("网页服务未启动：没有可用的局域网地址"
                              "（先接入路由器网络）")
+                self._start_midi_only("网络服务未就绪")
                 return
         self._report("移动端遥控：局域网模式，服务地址 %s" % ip)
         self._start_server(ip)
@@ -2666,10 +2695,14 @@ class WebRemote:
             setattr(self, attr, None)
 
     def _start_midi(self):
+        if self.midi_port is not None:
+            return                  # 已开：_rebuild 提前护口后正常路径幂等返回
         if not self.midi_hint:
             self._report("翻谱信号监听未配置端口")
             return
-        if self.hub is None:
+        if self.hub is None and self.enabled:
+            # hub=翻页命令/设备槽位推送。遥控关闭（只开谱面服务器）时
+            # 不建：不向已配对设备推送、不消费 48/49/72-81，只留启动音符
             self.hub = ScoreTurnHub(self.registry, lambda: self.tasker_port,
                                     self._report,
                                     silence=parse_silence_ms(
@@ -2683,22 +2716,25 @@ class WebRemote:
             self._report("翻谱信号监听已启动：%s" % self.midi_port.name)
 
     def try_reopen_midi(self):
-        """翻谱 MIDI 口自愈（App 联动端口自愈轮 10s 调用）：启动早于
-        loopMIDI 的同族受害场景（口未开→翻谱推送永久失效）补开口。
-        已启用才尝试（口未开或热拔掉线 dead 旗标）；失败静默（成功才
-        记日志，10s 节奏防刷屏）。非阻塞抢 _lock：设置页 apply 重建期间
-        让路，下轮再来；dead 收尾也在锁内（与 apply 互斥，不走锁外窗口）。"""
-        if not (self.enabled and self.midi_hint):
-            return False
+        """翻谱 MIDI 口自愈（App 联动端口自愈轮 10s 调用）：口未开/热拔
+        掉线时补开；两个开关都关（或翻谱口被清空）时收口——sync_midi 抢
+        _lock 让路时会丢掉「停口」意图，本轮回兜住，不留残留 hub 向已配
+        对设备推 48/49/72-81。失败静默（成功才记日志，10s 节奏防刷屏）。
+        非阻塞抢 _lock：设置页 apply 重建期间让路，下轮再来。"""
         if not self._lock.acquire(blocking=False):
             return False
         try:
+            if not (self._midi_needed() and self.midi_hint):
+                if self.midi_port is not None:
+                    self._stop_midi()
+                    self._report("翻谱信号监听已停用")
+                return False
             if self.midi_port is not None and self.midi_port.dead:
                 self._stop_midi()     # 热拔掉线：收尾并入「未打开」重开
             if self.midi_port is not None:
                 return False          # 双检：抢锁间隙已被 apply 起好
             try:
-                if self.hub is None:
+                if self.hub is None and self.enabled:
                     self.hub = ScoreTurnHub(
                         self.registry, lambda: self.tasker_port,
                         self._report,
@@ -2710,6 +2746,30 @@ class WebRemote:
                 return False
             self._report("翻谱信号监听已自动接上：%s" % self.midi_port.name)
             return True
+        finally:
+            self._lock.release()
+
+    def sync_midi(self):
+        """谱面服务器开关/地址热应用后同步翻谱口（只动 MIDI，不重建网络
+        服务）：刚启用=补开口，刚停用=收口。非阻塞抢锁——网络重建在后台
+        跑时让路，10s 自愈轮会补上；调用方不阻塞 UI。"""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            need = self._midi_needed() and self.midi_hint
+            if need and self.midi_port is None:
+                self._midi_hint_warned = False
+                self._start_midi()
+            elif not need and self.midi_port is not None:
+                self._stop_midi()
+                self._report("翻谱信号监听已停用")
+            elif self._midi_needed() and not self.midi_hint \
+                    and self.midi_port is None \
+                    and not getattr(self, "_midi_hint_warned", False):
+                # 启用态但翻谱端口为空：不吭声=用户以为已生效
+                self._midi_hint_warned = True
+                self._report("谱面服务器/翻谱已启用，但未配置翻谱端口："
+                             "在设置页「移动端遥控」卡选择端口")
         finally:
             self._lock.release()
 

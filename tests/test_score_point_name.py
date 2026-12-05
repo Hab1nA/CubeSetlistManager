@@ -47,6 +47,8 @@ def _app():
         watch=_FakeWatch(), q=_Q(),
         _load_lock=threading.Lock(), calls=queue.Queue())
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
+    app._adopt_entry = lambda i, k, e: \
+        setlist_gui.App._adopt_entry(app, i, k, e)
     _inst.bind(app)
     fed = []
     app.score_server = types.SimpleNamespace(preload=lambda s: fed.append(s))
@@ -77,7 +79,7 @@ def test_switch_done_point_entry_preloads_point_display():
     """跨工程切到定位点条目：预载发点名而非工程名。"""
     app, fed = _app()
     app._goto_send = lambda start, label: None
-    app._finish_switch_common = lambda e, p: None
+    app._finish_switch_common = lambda e, p, seq=None: None
     app._reseed_landed = lambda start: \
         setlist_gui.App._reseed_landed(app, start)
     app._switch_key = "pt:L#1"

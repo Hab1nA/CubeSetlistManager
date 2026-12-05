@@ -59,6 +59,10 @@ def _app(tmp_path):
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
     _inst.bind(app)
+    app._project_name_unique = lambda e: \
+        setlist_gui.App._project_name_unique(app, e)
+    app._adopt_entry = lambda i, k, e: \
+        setlist_gui.App._adopt_entry(app, i, k, e)
     app._goto_send = lambda start, label: None
     app._transport_state = lambda: "stopped"
     app._cur_point_entry = lambda: setlist_gui.App._cur_point_entry(app)
@@ -126,7 +130,7 @@ def test_switch_done_same_position_corner(tmp_path):
     app.dur_src = {}
     app.durations = {}
     app._persist = lambda: None
-    app._finish_switch_common = lambda e, p: None
+    app._finish_switch_common = lambda e, p, seq=None: None
     app.mtc._pos = 30.0                    # 开工程全帧：光标已在 P2 段头
     setlist_gui.App._switch_done(app, "L")
     assert app.cur_song_path == str(tmp_path / "s.cpr") or True
@@ -153,3 +157,219 @@ def test_point_play_at_head_keeps_position(tmp_path):
     setlist_gui.App._point_play(app)
     assert app.watch.position() == 30.0    # 修复前=None（resume 前 None 窗）
     assert app.watch.duration == 0.0       # play 只收闩+回灌，不动段坐标
+
+
+class _CaptureQ:
+    def __init__(self):
+        self.msgs = []
+
+    def put(self, v):
+        self.msgs.append(v)
+
+
+def test_switch_avoids_reopen_when_project_already_open(tmp_path,
+                                                        monkeypatch):
+    """工程已在 DAW 打开但记账为空（程序重启/上次切换超时/用户手开）：
+    点同工程定位点必须接续装载，不得关工程再开（真机 12-04：整工程重载）。"""
+    for adopted, cur_path in ((True, None),
+                             (False, str(tmp_path / "s.cpr"))):
+        app = _app(tmp_path)
+        app._delay_play_cancel = lambda: None
+        app._vj_cancel_transaction = lambda *a: None
+        app._daw_proj_here = lambda name: True
+        app._switch_key = None
+        app._play_after_switch = False
+        app.cur_song_path = cur_path
+        app.q = _CaptureQ()
+        app.ctrl = types.SimpleNamespace(
+            busy=False,
+            switch_to=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("工程已在场：不得关开工程")))
+        got = []
+        app._goto_worker = lambda *args: got.append(args)
+
+        class _T:
+            def __init__(self, target=None, args=(), **kw):
+                self.target, self.args = target, args
+
+            def start(self):
+                self.target(*self.args)
+
+        monkeypatch.setattr(setlist_gui.threading, "Thread", _T)
+        assert setlist_gui.App._switch(app, 1, "手动") is True
+        assert got and got[0][4] is adopted
+        if adopted:
+            # 指针前移+pending 挂账：同拍 tick 不抢跑重采纳（复审 P1）
+            assert app.cur == 1
+            assert isinstance(app._adopt_pending, tuple)
+            assert app._adopt_pending[0] == str(tmp_path / "s.cpr")
+
+    assert "同工程定位" in "".join(app.q.msgs)
+
+
+def test_switch_done_recovers_project_appearing_after_timeout(tmp_path):
+    """切换等待超时但工程随后出现：接续收尾（记账落盘），否则下一次同工程
+    定位点又要关开一遍（真机 12-04 首切超时后的复现序）。"""
+    app = _app(tmp_path)
+    app._switch_key = "pt:L#2"
+    app._play_after_switch = False
+    app.dur_src = {}
+    app.durations = {}
+    app._persist = lambda: None
+    app.q = _CaptureQ()
+    finished = []
+    app._finish_switch_common = \
+        lambda e, p, seq=None: finished.append((e["display"], p))
+    app.mtc._pos = None
+    app._daw_proj_here = lambda name: True
+    setlist_gui.App._switch_done(app, None)
+    assert finished and "P2" in finished[0][0]
+    assert any("打开超时但工程已出现" in m for m in app.q.msgs)
+
+    # 工程确实不在场：不装死接续（保持原有失败语义）
+    app._switch_key = "pt:L#2"
+    app._play_after_switch = False
+    finished.clear()
+    app.q.msgs.clear()
+    app._daw_proj_here = lambda name: False
+    setlist_gui.App._switch_done(app, None)
+    assert finished == []
+    assert app.q.msgs == []
+
+
+def test_switch_bare_entry_repairs_lost_mapping(tmp_path, monkeypatch):
+    """指针已指对的工程级条目、工程也在场，但装载态为空（首切超时/重启
+    恢复未成）：补装载映射与时长，不重载工程、不关开。"""
+    app = _app(tmp_path)
+    app.pl_keys = ["pt:L#1", "pt:L#2", "L"]
+    app.end_beh = ["", "", ""]
+    app.cur = 2
+    app.cur_song_path = None
+    app._delay_play_cancel = lambda: None
+    app._vj_cancel_transaction = lambda *a: None
+    app.q = _CaptureQ()
+    app.ctrl = types.SimpleNamespace(
+        busy=False,
+        switch_to=lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("工程已在场：不得关开工程")))
+    got = []
+    app._adopted_load = lambda key, gen: got.append(key)
+    monkeypatch.setattr(setlist_gui.daw_ctrl, "current_project",
+                        lambda: (1, "Cubase Pro 工程 - 歌"))
+    assert setlist_gui.App._switch(app, 2, "手动") is True
+    assert got == ["L"]
+    assert any("补装载映射" in m for m in app.q.msgs)
+
+    # 装载态已在：同一裸条目重复点击=沿用既有提示，不重载
+    app.cur_song_path = str(tmp_path / "s.cpr")
+    got.clear()
+    app.q.msgs.clear()
+    assert setlist_gui.App._switch(app, 2, "手动") is False
+    assert got == []
+    assert any("已是当前工程，不重载" in m for m in app.q.msgs)
+
+    # 排队回放（busy 期间点的同一裸条目，完成后接续执行）同享快路径：
+    # 不认 via="排队" 会立刻把刚打开的同一条目关掉重开（审查 P1）
+    app.q.msgs.clear()
+    assert setlist_gui.App._switch(app, 2, "排队") is False
+    assert got == []
+    assert any("已是当前工程，不重载" in m for m in app.q.msgs)
+
+
+def test_goto_worker_keeps_state_when_goto_not_sent(tmp_path):
+    """定位口缺席/GOTO 发送失败：不得切段坐标或重装载——光标没跳，
+    新段坐标会把旧位置判成「已播完」触发自动切歌。"""
+    app = _app(tmp_path)
+    app._goto_send = lambda start, label: False
+    app._reload_entry_slots = \
+        lambda e: (_ for _ in ()).throw(AssertionError("不得装载"))
+    app.cur = 0
+    app.cur_point_id = 1
+    setlist_gui.App._goto_worker(app, 1, app._resolve_entry("pt:L#2"),
+                                 True, False)
+    _drain(app)
+    assert app.cur == 0 and app.cur_point_id == 1
+    assert app.watch.duration == 0.0       # 段坐标未切
+
+
+def test_switch_ambiguous_same_name_falls_back_to_full_switch(tmp_path):
+    """素材库有同名不同路径工程时，窗口标题无法证明是哪份：adopt 不冒险，
+    仍按路径完整切换（宁可重开也不装载错工程的映射/段坐标）。"""
+    app = _app(tmp_path)
+    app._delay_play_cancel = lambda: None
+    app._vj_cancel_transaction = lambda *a: None
+    app._daw_proj_here = lambda name: True
+    app.cur_song_path = None
+    app.q = _CaptureQ()
+    app.songs = [{"name": "歌", "path": str(tmp_path / "other.cpr")},
+                 {"name": "歌", "path": str(tmp_path / "s.cpr")}]
+    called = []
+
+    class Ctrl:
+        busy = False
+
+        def switch_to(self, path, on_done=None):
+            called.append(path)
+            return False
+
+    app.ctrl = Ctrl()
+    app._switch_done = lambda name=None: None
+    assert setlist_gui.App._switch(app, 1, "手动") is False
+    assert called == [str(tmp_path / "s.cpr")]
+
+
+def test_adopt_finish_dropped_after_newer_load(tmp_path):
+    """adopt 的 GOTO/补开口在途时用户切走他曲（_load_gen 递增）：迟到的
+    finish 不得把旧指针/槽位写回（审查 P1 实证：会留下错指针并触发下一次
+    错误重开）。"""
+    app = _app(tmp_path)
+    app._load_gen = 7
+    app.cur_point_id = 1
+    setlist_gui.App._goto_worker(app, 1, app._resolve_entry("pt:L#2"),
+                                 False, False, True, 6, 0)
+    _drain(app)
+    assert app.cur_point_id == 1
+
+
+def test_goto_worker_resume_respects_delay_seq(tmp_path):
+    """全停/新切换递增 _delay_seq 后，收尾的自动 resume 不得把走带拉起来
+    （审查 P2：补开口把窗口放大到秒级）。"""
+    app = _app(tmp_path)
+    got = []
+    app._transport_thread = lambda a: got.append(a)
+    app._delay_seq = 3
+    entry = app._resolve_entry("pt:L#2")
+    setlist_gui.App._goto_worker(app, 1, entry, True, False, False, None, 2)
+    _drain(app)
+    assert got == []
+    setlist_gui.App._goto_worker(app, 1, entry, True, False, False, None, 3)
+    _drain(app)
+    assert got == ["resume"]
+
+
+def test_switch_done_timeout_skips_ambiguous_name(tmp_path):
+    """超时恢复只认唯一同名工程：素材库有同名双文件时窗口标题无法证明
+    是哪份，保持失败态而不是把另一份的映射/段坐标装上（审查 P2）。"""
+    app = _app(tmp_path)
+    app._switch_key = "pt:L#2"
+    app._play_after_switch = False
+    app.songs = [{"name": "歌", "path": str(tmp_path / "other.cpr")}]
+    app.q = _CaptureQ()
+    finished = []
+    app._finish_switch_common = lambda e, p, seq=None: finished.append(e)
+    app._daw_proj_here = lambda n: True
+    setlist_gui.App._switch_done(app, None)
+    assert finished == []
+
+
+def test_finish_switch_common_play_after_respects_seq(tmp_path):
+    """跨工程收尾的自动起播同样受延迟代际约束：装载期间按停止/全停后，
+    工程完成装载不得把走带拉起来（复审 P2）。"""
+    app = _app(tmp_path)
+    app._delay_seq = 5
+    app.calls = queue.Queue()
+    entry = app._resolve_entry("pt:L#2")
+    setlist_gui.App._finish_switch_common(app, entry, True, 4)
+    assert app.calls.empty()
+    setlist_gui.App._finish_switch_common(app, entry, True, 5)
+    assert not app.calls.empty()

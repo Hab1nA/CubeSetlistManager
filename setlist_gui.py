@@ -686,7 +686,10 @@ class App:
         self._adopted_name = None       # 横幅已跟随的工程名（手动跟随去重）
         self._play_after_switch = False  # 切换完成后是否自动开始播放
         self._pending_switch = None     # 切换中用户点的下一首（完成后执行）
+        self._adopt_pending = None      # 手动跟随补装载在途的工程路径（400ms
+        #   轮询去重：装载完成前 cur_song_path 仍空，不挡会每拍重复采纳）
         self._switch_key = None         # 进行中切换的 key 快照
+        self._switch_seq = None         # 并发起时的延迟起播代际（收尾比对）
         self._kb_warned = set()         # 未配置音色音符的告警去重
         self._pre_warned = set()        # 未配置预载槽位值的告警去重（同款）
         self.kb_err = ""                # 键盘自动化停用原因（监控栏显示）
@@ -695,6 +698,8 @@ class App:
         self.log_ring = collections.deque(maxlen=500)   # 新前端日志页数据源
         self.cur_point_id = None        # 已装载条目的定位点 id（裸条目=None）
         self._persist_lock = threading.Lock()   # 主/切歌/启动三线程共用写播放列表
+        self._mmc_lock = threading.Lock()   # 定位输出口开/弃互斥（GOTO 补开
+        #   与自愈/热切换可能并发：双开=一个句柄泄漏）
         self._obs_apply_lock = threading.Lock()  # 设置保存的 OBS 热应用串行化
         self._load_lock = threading.Lock()  # 装载代际守卫的校验+写原子化
         root.report_callback_exception = self._on_ui_error
@@ -1179,7 +1184,19 @@ class App:
     def _open_mmc_out(self, quiet=False):
         """定位输出口启动（_startup 工作线程调用）：双底座（Cubase=MMC GOTO、
         S1=MTC 全帧）+ 时码口已配；找不到/打不开只降级定位点定位，不拦主
-        流程。quiet=自愈轮静默重试（失败不记日志，10s 一轮防刷屏）。"""
+        流程。quiet=自愈轮静默重试（失败不记日志，10s 一轮防刷屏）。
+        非阻塞互斥：并发调用（GOTO 补开/自愈/热切换）只让一个真正开，
+        抢不到锁的走原「未就绪」告警或下轮自愈，绝不双开泄漏句柄。"""
+        if not self._mmc_lock.acquire(blocking=False):
+            return
+        try:
+            self._open_mmc_out_locked(quiet)
+        finally:
+            self._mmc_lock.release()
+
+    def _open_mmc_out_locked(self, quiet=False):
+        if self.mmc_out is not None:
+            return              # 已有口（并发补开的下游）：不覆盖不泄漏
         self.mmc_out = None
         if not self.facts.get("via_mr") or not self.clock_hint:
             return
@@ -1627,23 +1644,59 @@ class App:
             return False
         # 换工程/换定位点=现场语义切换：在途 C2 预载事务作废（§5.2）
         self._vj_cancel_transaction("换歌取消")
-        if via == "手动" and i == self.cur and entry["point"] is None:
+        # 「排队」回放也是用户请求：busy 期间点的裸条目在工程打开完成后
+        # 回放，若不认这条快路径会立刻关掉刚打开的同一条目再开（审查实证）。
+        # 不要求 i == self.cur：指针还停在旧条目（400ms 采纳窗口/失败切换
+        # 残留）时点已在场的工程同样不该关开（复审 P2 实证）。
+        if via in ("手动", "排队") and entry["point"] is None \
+                and self._project_name_unique(entry):
             ws = daw_ctrl.current_project()
             if ws and daw_ctrl.project_name_from_title(ws[1]) \
                     == entry["song_name"]:
-                self.q.put("《%s》已是当前工程，不重载" % entry["song_name"])
-                return False
+                if self.cur_song_path == entry["path"]:
+                    self.cur = i
+                    self.q.put("《%s》已是当前工程，不重载"
+                               % entry["song_name"])
+                    return False
+                # 装载态丢失/他曲记账（首切超时/重启恢复未成/采纳窗口）：
+                # 补装载映射与时长，不关开工程（真机 12-04 同族缺口）
+                self._adopt_entry(i, key, entry)
+                self.q.put("《%s》已是当前工程，补装载映射"
+                           % entry["display"])
+                return True
+                # 同名多文件由外层唯一性检查挡下，落到完整切换
         # 同工程定位点：免开关工程，停走带→GOTO→按需播放（不占 ctrl.busy）
-        # 活体门：DAW 已被手动关闭/崩掉时下面四个条件全不失效（ctrl 是本
-        # 软件自己的对象、cur_song_path 是记账值）→ GOTO 发进虚空只剩 ACK
+        # 活体门：DAW 已被手动关闭/崩掉时下面条件全不失效（ctrl 是本软件
+        # 自己的对象、cur_song_path 是记账值）→ GOTO 发进虚空只剩 ACK
         # 告警，永不拉起；门不过走完整切换（含冷启动拉起）。用户在 DAW 里
-        # 手开他工程也被此门拦截（否则 GOTO 挪错工程的光标）
+        # 手开他工程也被此门拦截（否则 GOTO 挪错工程的光标）。
+        # 「工程已在场」只认窗口标题，不再要求记账一致：程序重启/上次切换
+        # 超时/用户在 DAW 里手开工程后，cur_song_path 为空而工程明明开着
+        # ——按记账判会把同一工程关掉再开（真机 12-04 复现，Cubase 整工程
+        # 重载）。记账不一致时走 adopt 接续装载。mmc_out 也不作门：输出口
+        # 缺席时 _goto_send 会补开并告警收场，重开工程同样解决不了 GOTO。
         if entry["point"] is not None and self.ctrl is not None \
                 and not self.ctrl.busy \
-                and self.cur_song_path == entry["path"] \
                 and self._daw_proj_here(entry["song_name"]) \
-                and self.mmc_out is not None:
-            self.q.put("切换到《%s》：同工程定位，无需重开" % entry["display"])
+                and (self.cur_song_path == entry["path"]
+                     or self._project_name_unique(entry)):
+            adopt = self.cur_song_path != entry["path"]
+            gen = None
+            if adopt:
+                # 接续装载声明代际：GOTO/输出口补开在途时用户切走他曲，
+                # 迟到的 finish 不得把旧指针/槽位写回（跨工程分支靠
+                # cur_song_path 守卫，adopt 时它本就为空，须另立代际）
+                with self._load_lock:
+                    self._load_gen = getattr(self, "_load_gen", 0) + 1
+                    gen = self._load_gen
+                # 指针前移+挂 pending：tick 同拍（_pending_switch 回放先于
+                # _tick_banner）看到 want==name 且装载在途，不会抢跑式再
+                # 采纳把本次 gen 顶掉（复审 P1）
+                self.cur = i
+                self._adopt_pending = (entry["path"], gen)
+            self.q.put("切换到《%s》：工程已打开，%s" % (
+                entry["display"],
+                "接续装载并定位，无需重开" if adopt else "同工程定位，无需重开"))
             was_live = (self.watch is not None
                         and self.watch.is_transport_live())
             if self.watch is not None:
@@ -1653,7 +1706,8 @@ class App:
                 #   poll 先于 finish 判 finished 会把手动选的段直接跳过。
                 #   停止键需求在 reset 前采样的 was_live 里（S1 开关语义）
             threading.Thread(target=self._goto_worker,
-                             args=(i, entry, play_after, was_live),
+                             args=(i, entry, play_after, was_live, adopt,
+                                   gen, getattr(self, "_delay_seq", 0)),
                              daemon=True).start()
             return True
         if self.ctrl is None or not self.ctrl.switch_to(
@@ -1670,6 +1724,9 @@ class App:
             return False
         self._switch_key = key      # 快照：完成时按 key 归属，防编排变动张冠李戴
         self._play_after_switch = play_after
+        # 发起时的延迟起播代际：装载期间按停止/全停/新切换后，收尾的
+        # 自动起播不得把走带拉起来（_finish_switch_common 比对）
+        self._switch_seq = getattr(self, "_delay_seq", 0)
         if self.watch is not None:  # watch 没起来（VJ 链构造失败）不得炸切歌，
             self.watch.reset()      #   与 _panic 同款守卫（审计实测可达）；但
                                     #   旧工程关窗期间尾流 QF 会重灌位置——
@@ -1687,6 +1744,14 @@ class App:
                    % (entry["display"], "已排队" if via == "排队" else via))
         return True
 
+    def _project_name_unique(self, entry):
+        """素材库里该歌名只对应这一个工程文件。adopt 只按窗口标题认工程
+        （Cubase 无工程路径 API）：同名多文件时无法确认窗口里是哪一个，
+        不冒险接续——走按路径的完整切换打开正确的那份。"""
+        return not any(s["path"] != entry["path"]
+                       and s["name"] == entry["song_name"]
+                       for s in getattr(self, "songs", ()))
+
     def _daw_proj_here(self, song_name):
         """同工程免重开分支的活体门：DAW 在场且当前打开的正是这首歌的
         工程（窗口标题对名，:1332 「已是当前工程」同款口径）。枚举有成本
@@ -1695,22 +1760,37 @@ class App:
         return ws is not None and daw_ctrl.project_name_from_title(ws[1]) \
             == song_name
 
-    def _goto_worker(self, i, entry, play_after, was_live):
-        """同工程定位点切换（工作线程）：停走带→GOTO→主线程装载段区间。
+    def _goto_worker(self, i, entry, play_after, was_live, adopt=False,
+                     gen=None, seq=None):
+        """定位点切换（工作线程）：停走带→GOTO→主线程装载段区间。
+        adopt=True=工程已在场但本程序记账为空（程序重启/上次切换超时/
+        用户在 DAW 里手开）：同一收尾按条目重装载落账，不关开工程。
+        gen=发布时的装载代际（adopt 用：GOTO/补开口在途时用户切走他曲，
+        迟到的 finish 不得把旧指针/槽位写回）；seq=发布时的延迟起播代际
+        （全停/新切换递增后，收尾的 resume 不起播）。
         停止键失焦偶发失败仅记日志——GOTO 在播放中落地光标仍会跳，自愈。"""
         # 已停态不发停止（_point_play 同款守卫）：段间链进到达时走带已停，
         # S1 停止键是开关——停了再停反起播，从旧光标位续播空档素材。
         # was_live 由 _switch 在 watch.reset 之前采样传入
         if was_live:
             self.ctrl.transport("stop")
-        self._goto_send(entry["point"]["start"], entry["display"])
+        if adopt:
+            self._shift_reset()     # 接续装载=换歌语义：旧工程移调不带过来
+        sent = self._goto_send(entry["point"]["start"], entry["display"])
 
         def finish():
+            if sent is False:
+                return              # 定位没发出：光标未跳，切段坐标会误判
+                #   「已播完」触发自动切歌；保持旧状态，告警已由 _goto_send 记
+            if adopt and gen is not None \
+                    and gen != getattr(self, "_load_gen", 0):
+                return              # 已被更新的切换/装载取代：不写回旧指针
             if (not (0 <= i < len(self.pl_keys))
                     or self.pl_keys[i] != points.pt_key(
-                        entry["lib_key"], entry["point"]["id"])
-                    or self.cur_song_path != entry["path"]):
-                return              # 编排已变/已切走他曲：弃本次装载
+                        entry["lib_key"], entry["point"]["id"])):
+                return              # 编排已变：弃本次装载
+            if not adopt and self.cur_song_path != entry["path"]:
+                return              # 已切走他曲：弃本次装载
             self.cur = i
             # 点粒度槽位随切点重装载（同工程≠同映射：每点可各配一组，
             # 11-13 真机翻案=此处漏装=踩钉/跳点后琴上仍发旧点音色）
@@ -1726,7 +1806,8 @@ class App:
                 self.watch.set_duration(
                     entry["point"]["end"] - entry["point"]["start"],
                     entry["point"]["start"])
-            if play_after:
+            if play_after and (seq is None
+                               or seq == getattr(self, "_delay_seq", 0)):
                 # resume 而非 play：光标已被上面的 GOTO 放在段起点，通用
                 # play 的回零会打回工程头；play 也不走 _point_play 二次
                 # GOTO（免重复定位与「未响应」误报）
@@ -1737,10 +1818,15 @@ class App:
     def _goto_send(self, start, label):
         """发定位指令并登记 ACK（任意线程；1.2 秒内时码无变化则告警）。
         Cubase=MMC GOTO；S1=MTC 全帧（真机校准：S1 同步页勾选+时码源=本口，
-        停止态收全帧即跟随定位，先停后定位语义与 Cubase 相同）。"""
+        停止态收全帧即跟随定位，先停后定位语义与 Cubase 相同）。
+        输出口缺席先就地补开：loopMIDI 晚于本程序启动时，同工程定位不能
+        因暂时没口退化成重开工程（重开同样发不出 GOTO，只会更糟）。"""
         if self.mmc_out is None:
-            self.q.put("定位输出口未就绪：无法定位《%s》" % label)
-            return
+            self._open_mmc_out(quiet=True)
+        if self.mmc_out is None:
+            self.q.put("定位输出口未就绪：无法定位《%s》（先修端口，"
+                       "同工程定位点不会重开工程）" % label)
+            return False
         pre = self.mtc.position() if self.mtc is not None else None
         payload = (points.mtc_full_frame_bytes(start)
                    if self.facts.get("name") == "studioone"
@@ -1748,10 +1834,19 @@ class App:
         err = mb.send_sysex_h(self.mmc_out, payload)
         if err:
             self.q.put("定位发送失败：%s，输出口已弃，10 秒内自愈重开" % err)
-            mb.close_out(self.mmc_out)   # 输出口无热拔通知，发送失败即弃口，
-            self.mmc_out = None          #   自愈循环按「未打开」重开（11-11）
-        else:
-            self._goto_ack = (pre, time.time(), label)
+            self._drop_mmc_out()   # 输出口无热拔通知，发送失败即弃口，
+            #   自愈循环按「未打开」重开（11-11）
+            return False
+        self._goto_ack = (pre, time.time(), label)
+        return True
+
+    def _drop_mmc_out(self):
+        """弃定位输出口（发送失败/热切换）：开弃互斥，防与补开并发双开。"""
+        with self._mmc_lock:
+            h = self.mmc_out
+            self.mmc_out = None
+            if h is not None:
+                mb.close_out(h)
 
     def _reseed_landed(self, start):
         """GOTO 收尾回灌：全帧先到又被收尾 reset 清掉时（finish 走 calls
@@ -1770,11 +1865,23 @@ class App:
         self._switch_key = None
         play_after = self._play_after_switch
         self._play_after_switch = False
-        if name is None or not key:
+        seq = getattr(self, "_switch_seq", None)
+        self._switch_seq = None
+        if not key:
             return
         entry = self._resolve_entry(key)
         if entry is None:
             return
+        if name is None:
+            # 等待窗口超时（大工程加载可超过 120s 上限）：工程稍后才出现
+            # 时不能装死——记账为空会让下一次同工程定位点再走「关工程+
+            # 重开」（真机 12-04 复现）。探到目标工程确实已在场就接续收尾；
+            # 同名多文件时窗口标题无法证明是哪份，不冒险装错，保持失败态。
+            if not self._daw_proj_here(entry["song_name"]) \
+                    or not self._project_name_unique(entry):
+                return
+            self.q.put("《%s》打开超时但工程已出现：接续装载"
+                       % entry["display"])
         # 谱面服务器条目名立即落账：后面 _read_span（网络盘整文件读）与两次
         # load_slots 可能秒级，期间 DAW 里抢先起播的启动音符会带上一首的
         # 歌名发 cue（对端放错谱）。project 已打开=当前条目确定，先记。
@@ -1793,7 +1900,7 @@ class App:
                     entry["point"]["end"] - entry["point"]["start"],
                     entry["point"]["start"])
             self._goto_send(entry["point"]["start"], entry["display"])
-            self._finish_switch_common(entry, play_after)
+            self._finish_switch_common(entry, play_after, seq)
             return
         # 打开后再测一次时长；手动设定不被自动识别覆盖（需要时点「重新识别」）
         d, left = _read_span(entry["path"])
@@ -1813,9 +1920,9 @@ class App:
         if self.watch is not None:  # 同 _switch：watch 缺席降级态不炸后台线程
             self.watch.reset()      #   同一坐标系（文件的 left 配手动秒数会错位）
             self.watch.set_duration(d, left)   # 纪元闭合同 _switch_done
-        self._finish_switch_common(entry, play_after)
+        self._finish_switch_common(entry, play_after, seq)
 
-    def _finish_switch_common(self, entry, play_after):
+    def _finish_switch_common(self, entry, play_after, seq=None):
         """切换收尾公共段（_switch_done 工作线程）：音色映射装载+焦点/自动播。"""
         pid = entry["point"]["id"] if entry["point"] else None
         loaded = self._load_inst_slots(entry["path"], pid)
@@ -1836,7 +1943,8 @@ class App:
             for rt in self.insts.values() if rt.slots)
         if counts:
             self.q.put(ui_text.MAP_LOADED_LOG % (entry["song_name"], counts))
-        if play_after:
+        if play_after and (seq is None
+                           or seq == getattr(self, "_delay_seq", 0)):
             # 等待加载的循环放后台线程，别堵主线程的状态轮询
             self.calls.put(lambda: threading.Thread(
                 target=self._auto_play, daemon=True).start())
@@ -2409,6 +2517,14 @@ class App:
                 if score_fields["note"] in reserved:
                     return ("启动音符 %d 与翻谱音符冲突"
                             % score_fields["note"])
+                # 启动音符经翻谱口到达：端口为空=启用即静默失听，保存时
+                # 就地拒绝（设置页把「翻谱端口」清成「无」的场景）
+                midi_in = str(web_fields.get(
+                    "midiIn", self.web_cfg.get("midiIn")) or "").strip()
+                if not midi_in:
+                    return ("启用谱面服务器需要选择翻谱端口："
+                            "在「移动端遥控」卡选「翻谱端口」")
+        old_web_cfg = dict(self.web_cfg)   # 落盘失败回滚用
         self.web_cfg.update(web_fields)
         if "topMost" in p:      # 只落盘：置顶由演出模式 js_api 承担
             self.top_most = bool(p["topMost"])
@@ -2511,6 +2627,11 @@ class App:
                 cfg["scoreServer"] = dict(score_fields)
             _save_config(cfg)
         except (ValueError, OSError) as e:
+            # 回滚运行时 web 配置：否则用同一表单重试时 web_changed 已为
+            # false，_apply_web 不再跑——磁盘/表单是新端口，运行时仍旧口
+            # （score-only 下 sync_midi 继续开旧口，新口永远不出声）
+            self.web_cfg.clear()
+            self.web_cfg.update(old_web_cfg)
             self.q.put("配置保存失败：%s" % e)
             return "配置保存失败：%s" % e
         if ports_changed:
@@ -2534,6 +2655,11 @@ class App:
         except Exception as e:      # 手改坏配置：不炸设置保存
             self.q.put("谱面服务器应用失败：%s" % _err(e))
             return
+        # 谱面服务器的启动音符经翻谱口到达：开关/地址热应用后同步 MIDI 口
+        # （遥控关着时也要为它单独监听；遥控开着而刚启用则补开口）
+        web = getattr(self, "web", None)
+        if web is not None:
+            threading.Thread(target=web.sync_midi, daemon=True).start()
         if not ss.active:
             return
         cur = self.cur
@@ -3999,9 +4125,7 @@ class App:
             self.q.put("时码服务未就绪：端口名称已保存，重启程序后生效")
         # MMC 输出口跟随时码口热切换（同一虚拟口喂 GOTO；停用/换口即重开）
         if clock_changed:
-            if self.mmc_out is not None:
-                mb.close_out(self.mmc_out)
-                self.mmc_out = None
+            self._drop_mmc_out()
             if self.clock_hint:
                 self._open_mmc_out()
         if self.kb_port is not None:
@@ -4089,7 +4213,7 @@ class App:
                 return
             # 定位输出口（成功时 _open_mmc_out 自带一条日志）：双底座都要
             # 自愈——_goto_send 发送失败对两底座统一弃口，只补 Cubase 会让
-            # S1 弃口后永不重开，后续跳点退化为完整工程切换
+            # S1 弃口后永不重开，后续跳点因缺口发不出 GOTO
             if (self.facts.get("via_mr") and self.clock_hint
                     and self.mmc_out is None):
                 self._open_mmc_out(quiet=True)
@@ -4418,6 +4542,42 @@ class App:
             return "playing"
         return "paused" if w.ever_live() else "stopped"
 
+    def _need_adopt(self, cur_e, want, name):
+        """是否需要对位采纳：指针条目与标题漂移，或装载态丢失（切换超时/
+        重启恢复未成——此时 want==name，光比名字会永远跳过，映射/段时长
+        不补）。want is None 不在此判：外层 _adopted_name 去重只采纳一次，
+        在此无条件 True 会让 400ms 轮询无限重复游离/重采。装载在途由
+        _adopt_pending 的 (path, gen) 挡住——按 gen 精确匹配，同路径的新
+        装载不会被旧装载的清理误放行。"""
+        if want is not None and want != name:
+            return True
+        pend = self._adopt_pending
+        return (cur_e is not None and want == name
+                and self.cur_song_path != cur_e["path"]
+                and not (isinstance(pend, tuple)
+                         and pend[0] == cur_e["path"]))
+
+    def _adopt_entry(self, i, key, e):
+        """按已指对的条目落位并异步装载（tick 装载缺失补、裸条目快路径
+        共用）：清槽+代际、作废旧工程段坐标、预载名对齐。不动时长——
+        装载半程按条目计算。"""
+        self.cur = i
+        with self._load_lock:   # 清空+代际递增原子化（同 _switch）
+            self._clear_inst_slots()
+            self.cur_point_id = None
+            self._load_gen = getattr(self, "_load_gen", 0) + 1
+            gen = self._load_gen
+        if e["point"] is not None and self.watch is not None \
+                and self.cur_song_path != e["path"]:
+            self.watch.reset()               # 跨工程采纳：旧工程绝对
+            self.watch.set_duration(0, 0.0)  # 秒立即作废——装载 IO 窗
+            #   口（网络盘秒级）内不得拿旧位置参与新工程对位/显示
+        self._adopt_pending = (e["path"], gen)   # 装载在途去重（见 tick）
+        self._adopted_load(key, gen)
+        # 手动跟随也是「当前条目」变更：cue 带错歌名=谱面放错，预载
+        # 与切歌路径同口径（定位点条目=点名）
+        _score_preload(self, _score_name(e))
+
     def _adopt(self, name, changed=True):
         """手动跟随：Cubase 里的工程被人工变更（横幅发现标题对不上指针）
         → 按标题对位播放列表。命中=采纳：指针立即就位，时长/音色映射 IO
@@ -4432,7 +4592,11 @@ class App:
         cur_e = (self._resolve_entry(self.pl_keys[self.cur])
                  if self.cur is not None and self.cur < len(self.pl_keys)
                  else None)
-        if cur_e is not None and cur_e["song_name"] == name:
+        # 短路只认「指针对且装载态也在」：切换超时/重启后指针可能已指对
+        # 条目而 cur_song_path 为空（装载从未落账），此时提前返回=映射/时长
+        # 永远不补，播放时琴上没音色（真机 12-04 首切超时现场）
+        if cur_e is not None and cur_e["song_name"] == name \
+                and self.cur_song_path == cur_e["path"]:
             return          # 当前条目（含定位点）即该工程：指针已对，不重采
         if changed:
             self._shift_reset()
@@ -4454,26 +4618,13 @@ class App:
                 break
         if hit is not None:
             i, k, e = hit
-            self.cur = i
-            with self._load_lock:   # 清空+代际递增原子化（同 _switch）
-                self._clear_inst_slots()
-                self.cur_point_id = None
-                self._load_gen = getattr(self, "_load_gen", 0) + 1
-                gen = self._load_gen
-            if e["point"] is not None and self.watch is not None \
-                    and self.cur_song_path != e["path"]:
-                self.watch.reset()               # 跨工程采纳：旧工程绝对
-                self.watch.set_duration(0, 0.0)  # 秒立即作废——装载 IO 窗
-                #   口（网络盘秒级）内不得拿旧位置参与新工程对位/显示
-            self._adopted_load(k, gen)
-            # 手动跟随也是「当前条目」变更：cue 带错歌名=谱面放错，预载
-            # 与切歌路径同口径（定位点条目=点名）
-            _score_preload(self, _score_name(e))
+            self._adopt_entry(i, k, e)
             self.q.put("已跟随手动打开：《%s》" % name)
             return
         self.cur = None
         self.cur_song_path = None
         self.cur_point_id = None
+        self._adopt_pending = None
         self._clear_inst_slots()
         if self.watch is not None:
             self.watch.reset()
@@ -4488,41 +4639,51 @@ class App:
         原子化关闭。写状态均为无锁属性/GIL 原子（_switch_done 同款）。"""
         e = self._resolve_entry(key)
         if e is None:
+            self._adopt_pending = None   # 条目已删：清在途标记防 tick 卡住
             return
         path = e["path"]
         pt = e["point"]
 
         def run():
-            if pt is not None:          # 定位点条目：段区间，不动 durations
-                d, left = pt["end"] - pt["start"], pt["start"]
-            else:
-                d_file, left = _read_span(path)
-                d = self.durations.get(key) or d_file or 0.0
-            pid = pt["id"] if pt is not None else None
-            loaded = self._load_inst_slots(path, pid)
-            with self._load_lock:
-                if gen != self._load_gen:
-                    return              # 已被更新的一次装载/切歌取代
-                if pt is None:
-                    self.durations[key] = d
-                if self.watch is not None:
-                    self.watch.reset()  # 纪元闭合同 _switch_done：装载半程的
-                    #   IO 窗口里旧工程可能还在播（尾流 QF 重灌位置），提交
-                    #   时刻复位兜住，旧位置不得穿越新歌坐标系
+            try:
+                if pt is not None:      # 定位点条目：段区间，不动 durations
+                    d, left = pt["end"] - pt["start"], pt["start"]
+                else:
+                    d_file, left = _read_span(path)
+                    d = self.durations.get(key) or d_file or 0.0
+                pid = pt["id"] if pt is not None else None
+                loaded = self._load_inst_slots(path, pid)
+                with self._load_lock:
+                    if gen != self._load_gen:
+                        return          # 已被更新的一次装载/切歌取代
                     if pt is None:
-                        self.watch.set_duration(d, left)   # 不复位：位置自证
-                    else:
-                        # 定位点段坐标不在此装载：手动打开的工程停在任意
-                        # 光标处，首个点条目未必含真实位置——主线程
-                        # _repick_by_position 已按位置选段，此处再写会与它
-                        # 竞态互相覆写（时长 0=推进暂闭，对位 tick 随后填）
-                        self.watch.set_duration(0, 0.0)
-                for ipid, s in loaded.items():
-                    rt = self.insts.get(ipid)
-                    if rt is not None:       # 期间热重载移除：丢弃该段
-                        rt.slots = s
-                self.cur_song_path = path
-                self.cur_point_id = pid
+                        self.durations[key] = d
+                    if self.watch is not None:
+                        self.watch.reset()  # 纪元闭合同 _switch_done：装载
+                        #   半程的 IO 窗口里旧工程可能还在播（尾流 QF 重灌
+                        #   位置），提交时刻复位兜住，旧位置不得穿越新歌
+                        #   坐标系
+                        if pt is None:
+                            self.watch.set_duration(d, left)   # 位置自证
+                        else:
+                            # 定位点段坐标不在此装载：手动打开的工程停在
+                            # 任意光标处，首个点条目未必含真实位置——主线程
+                            # _repick_by_position 已按位置选段，此处再写会与
+                            # 它竞态互相覆写（时长 0=推进暂闭，对位 tick 随后填）
+                            self.watch.set_duration(0, 0.0)
+                    for ipid, s in loaded.items():
+                        rt = self.insts.get(ipid)
+                        if rt is not None:   # 期间热重载移除：丢弃该段
+                            rt.slots = s
+                    self.cur_song_path = path
+                    self.cur_point_id = pid
+            except Exception as e:
+                self.q.put("音色映射装载失败：%s" % _err(e))
+            finally:
+                # 按 (path, gen) 精确清理：同路径的新装载有自己的 gen，
+                # 不被旧装载放行；异常路径也兜住，防 tick 永久卡住
+                if self._adopt_pending == (path, gen):
+                    self._adopt_pending = None
         threading.Thread(target=run, daemon=True).start()
 
     def _reload_entry_slots(self, e):
@@ -4666,15 +4827,24 @@ class App:
                     cur_e = _want()
                     want = cur_e["song_name"] if cur_e else None
                     # 手动跟随：标题变化或与指针漂移（人工在 DAW 开了别的
-                    # 歌、播放列表被编辑）→ 按标题对位播放列表（_adopt），
-                    # 采纳后 want 重取；busy 走上面的过渡分支，不与切歌
-                    # 流程抢跑。
-                    if name != self._adopted_name or (want is not None
-                                                      and want != name):
+                    # 歌、播放列表被编辑）或装载态丢失 → 按标题对位播放列表
+                    # （_adopt），采纳后 want 重取；busy 走上面的过渡分支，
+                    # 不与切歌流程抢跑。
+                    need = self._need_adopt(cur_e, want, name)
+                    if name != self._adopted_name or need:
                         changed = name != self._adopted_name   # 先取再写
                         self._adopted_name = name
-                        if want is None or want != name:
-                            self._adopt(name, changed)
+                        if need:
+                            if want is not None and want == name:
+                                # 装载态丢失：指针已指对条目，按它补装载
+                                # （不按标题重选条目；同名多文件不冒险）
+                                if cur_e is not None and                                         self._project_name_unique(cur_e):
+                                    self._adopt_entry(self.cur,
+                                                      cur_e["key"], cur_e)
+                                    self.q.put("已跟随手动打开：《%s》"
+                                               % name)
+                            else:
+                                self._adopt(name, changed)
                             cur_e = _want()
                             want = cur_e["song_name"] if cur_e else None
                     # 定位点随位置对位：DAW 位置落在哪个点的区间里，指针

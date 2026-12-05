@@ -89,6 +89,8 @@ def _app(name="X", durs=None, pl=("a", "b")):
         setlist_gui.App._adopted_load(app, key, gen)
     app._resolve_entry = lambda key: \
         setlist_gui.App._resolve_entry(app, key)
+    app._adopt_entry = lambda i, k, e: \
+        setlist_gui.App._adopt_entry(app, i, k, e)
     return app
 
 
@@ -632,3 +634,67 @@ def test_startup_restore_preloads_score_song(monkeypatch, tmp_path):
     setlist_gui.App._load_songs(app)
     assert app.cur == 0
     assert fed == ["X"]                     # 恢复即预载（首歌 cue 带歌名）
+
+
+def test_adopt_recovers_lost_load_state(monkeypatch):
+    """指针已指对条目但装载态为空（切换超时/重启）：_adopt 不得因指针
+    已对短路——必须把时长/映射/cur_song_path 补落账，否则播放时琴上
+    没音色（真机 12-04 首切超时现场）。"""
+    monkeypatch.setattr(setlist_gui.cpr_meta, "read_locators",
+                        lambda p: (0.0, 120.0))
+    monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
+                        lambda p, kind=None, point_id=None, **kw: {"s": 1})
+    app = _app()
+    app.cur = 1                              # 指针已指到 b（song_name=Y）
+    app.cur_song_path = None                 # 但装载从未落账
+    app.score_server = types.SimpleNamespace(preload=lambda s: None)
+    setlist_gui.App._adopt(app, "Y")
+    assert _wait(app, lambda: app.cur_song_path == "/p2"
+                 and app.insts["juno"].slots == {"s": 1})
+    assert app.durations["b"] == 120.0
+
+    # 装载态在：指针已对=短路，不重复装载/复位
+    _drain(app)
+    app._shift_reset = lambda: None
+    ops = []
+    app._adopted_load = lambda key, gen: ops.append(key)
+    setlist_gui.App._adopt(app, "Y")
+    assert ops == []
+
+
+def test_need_adopt_covers_lost_load_state():
+    """采纳判定三分支：漂移/null 必采纳；指针与装载都对=不采纳；装载态
+    丢失（cur_song_path 空）必采纳，在途由 _adopt_pending 去重（审查 P1：
+    原调用条件 want==name 时整段跳过，补装载永远不触发）。"""
+    app = _app()
+    app.cur = 1
+    e = app._resolve_entry("b")
+    app.cur_song_path = None
+    app._adopt_pending = None
+    assert setlist_gui.App._need_adopt(app, e, "Y", "Y") is True
+    app.cur_song_path = "/p2"
+    assert setlist_gui.App._need_adopt(app, e, "Y", "Y") is False
+    app.cur_song_path = None
+    app._adopt_pending = ("/p2", 1)   # 同路径装载在途（按 gen 精确）
+    assert setlist_gui.App._need_adopt(app, e, "Y", "Y") is False
+    assert setlist_gui.App._need_adopt(app, e, "X", "Y") is True
+    # want=None（游离/cur 空）不在本函数触发：外层 _adopted_name 去重
+    # 只采纳一次，这里无条件 True=400ms 无限重复（复审 P1）
+    assert setlist_gui.App._need_adopt(app, None, None, "Y") is False
+
+
+def test_adopt_pending_cleared_on_load_exception(monkeypatch):
+    """装载半程抛异常也必须清在途标记（复审 P2）：残留会让 lost-load
+    恢复永久不再重试。"""
+    monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            RuntimeError("boom")))
+    app = _app()
+    e = app._resolve_entry("b")
+    setlist_gui.App._adopt_entry(app, 1, "b", e)
+    assert isinstance(app._adopt_pending, tuple)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and app._adopt_pending is not None:
+        time.sleep(0.02)
+    assert app._adopt_pending is None
+    assert setlist_gui.App._need_adopt(app, e, "Y", "Y") is True

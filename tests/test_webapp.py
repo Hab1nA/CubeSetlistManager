@@ -2012,7 +2012,8 @@ def test_settings_score_roundtrip(monkeypatch):
         vj_hint="", kb_hint="", clock_hint="", top_most=True,
         exit_close_apps=False, launch_apps=True, daw="cubase",
         ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
-        pl_keys=[], web_cfg=dict(web_remote.DEFAULT_WEB_REMOTE),
+        pl_keys=[], web_cfg=dict(web_remote.DEFAULT_WEB_REMOTE,
+                                 midiIn="Score Automation"),
         _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
         # 保留集=翻谱口消费者（翻页命令 + 设备槽位 72-81）
         score_server=types.SimpleNamespace(
@@ -2033,6 +2034,13 @@ def test_settings_score_roundtrip(monkeypatch):
         "enabled": True, "url": "http://h:1", "note": 49, "bars": 2}})
     assert err and "冲突" in err
     assert calls == []
+    # 未选翻谱端口：启动音符无处到达，拒绝（不落盘不热应用）
+    fake.web_cfg["midiIn"] = ""
+    err = sg.App._settings_apply_web(fake, {"score": {
+        "enabled": True, "url": "http://h:1", "note": 50, "bars": 2}})
+    assert err and "翻谱端口" in err
+    assert calls == []
+    fake.web_cfg["midiIn"] = "Score Automation"
     # 合法：整段落盘 + 热应用
     assert sg.App._settings_apply_web(fake, {"score": {
         "enabled": True, "url": " http://192.168.1.20:8765 ",
@@ -2604,3 +2612,44 @@ def test_apply_obs_rename_converges_state():
             q=_Q())
         sg.App._apply_obs_web(app, None, "新名", None, None)
         assert sync.blacks == want
+
+
+def test_failed_save_rolls_back_web_cfg(monkeypatch):
+    """落盘失败必须回滚运行时 web 配置：否则同一表单重试时 web_changed
+    已为 false，_apply_web 不再跑——磁盘/表单是新端口，运行时仍旧口
+    （score-only 下 sync_midi 继续开旧口，新口永远不出声；复审 P2）。"""
+    disk = {"scoreServer": {"enabled": True, "url": "http://old:1",
+                            "token": "t0", "note": 50, "bars": 2}}
+    monkeypatch.setattr(sg, "_load_config",
+                        lambda: json.loads(json.dumps(disk)))
+    calls = []
+    fake = types.SimpleNamespace(
+        vj_hint="", kb_hint="", clock_hint="", top_most=True,
+        exit_close_apps=False, launch_apps=True, daw="cubase",
+        ccfg={"projectsRoot": "C:/x"}, web=None, ctl=None, cur=None,
+        pl_keys=[], web_cfg=dict(web_remote.DEFAULT_WEB_REMOTE,
+                                 midiIn="Score Automation"),
+        _obs_apply_lock=threading.Lock(), _clock_changed=False, q=_Q(),
+        score_server=types.SimpleNamespace(
+            reserved={48, 49} | set(range(72, 82))),
+        _apply_ports=lambda: calls.append("ports"),
+        _apply_web=lambda: calls.append("web"),
+        _apply_score=lambda: calls.append("score"),
+        _web_config_payload=lambda **f: dict(
+            web_remote.DEFAULT_WEB_REMOTE, **f))
+
+    def boom(cfg):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sg, "_save_config", boom)
+    err = sg.App._settings_apply_web(fake, {"web": {"midiIn": "NewPort"}})
+    assert err and "disk full" in err
+    assert fake.web_cfg["midiIn"] == "Score Automation"    # 运行时回滚
+    assert calls == []
+    # 重试成功：新端口仍被识别为变更并热应用
+    monkeypatch.setattr(sg, "_save_config",
+                        lambda cfg: disk.clear() or disk.update(cfg))
+    assert sg.App._settings_apply_web(
+        fake, {"web": {"midiIn": "NewPort"}}) is None
+    assert fake.web_cfg["midiIn"] == "NewPort"
+    assert "web" in calls

@@ -3082,16 +3082,20 @@ function stDirty() {
   const badPort = ports.some(id => !portOk(id));
   const on = scoreOn();
   const badNote = on && !scoreNoteOk(), badBars = on && !scoreBarsOk();
-  const bad = badPort || badNote || badBars;
+  // 启动音符经翻谱口到达：启用态端口为空=保存成功也永远收不到
+  const badMidi = on && $("#st-pg").value === "";
+  const bad = badPort || badNote || badBars || badMidi;
   ports.forEach(id =>
       $("#" + id).classList.toggle("invalid", !portOk(id)));
   $("#st-score-note").classList.toggle("invalid", badNote);
   $("#st-score-bars").classList.toggle("invalid", badBars);
+  $("#st-pg").classList.toggle("invalid", badMidi);
   stScoreNote();
   const dirty = stBase !== null && stSnap() !== stBase;
   $("#st-dirty").hidden = !dirty;
   $("#st-save").disabled = dirty && !bad ? false : true;
   $("#st-save").title = badPort ? "端口须为 1-65535 的整数"
+      : badMidi ? "启用谱面服务器需要选择翻谱端口"
       : badNote ? "启动音符须为 0-127 且避开翻谱占用的音符"
       : badBars ? "预备小节须为 0-8 的整数" : "";
 }
