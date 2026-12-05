@@ -1872,6 +1872,10 @@ class App:
         if time.time() - getattr(self, "_vj_op_at", 0.0) <= 1.5:
             return                      # 本软件动作（含 DAW 内部回零）引起
         self.q.put("DAW 回零 → 默认 VJ")
+        if self.sync is not None:
+            # 回零属「操作停走带」：随后的断流保持循环/默认背景（先暂停
+            # 再回零由 _vj_reset_stage 的 paused 门保持暂停）
+            self.sync.mark_entry_end()
         self._vj_reset_stage()
 
     def _drop_mmc_out(self):
@@ -4322,6 +4326,11 @@ class App:
                 pass                    # 曲终自动停：保留曲终窗口（规则3）
             else:
                 self.sync.mark_manual()  # 手动走带动作：解除曲终窗口（规则5）
+            if action == "rewind":
+                # 回零是「操作停走带」不是手动暂停：随后的断流保持循环/
+                # 默认背景（规则6）。先按暂停再回零由 _vj_reset_stage 的
+                # paused 门保持暂停态，不受影响。
+                self.sync.mark_entry_end()
         if action in ("stop", "rewind"):
             # 停止/回零=现场语义切换：在途 C2 预载事务作废（§5.2）
             self._vj_cancel_transaction("取消")
@@ -4345,11 +4354,15 @@ class App:
         """回零清台（_transport_thread 的 rewind 两路收口处调用）：有默认
         VJ → 回落循环它；否则熄屏归黑。循环槽位与回落中的默认不打断（它们
         是应跨曲目保持的背景，保持到新的 VJ 信号；最后一首曲终后也一样），
-        只清一遍停视频的定格画面。OBS 动作走工作线程（与 panic/settings 同
-        纪律，不占主线程）；state 收敛仅在动作成功时（与 note worker 同款
-        纪律——失败画面未动，不撒谎）。"""
+        只清一遍停视频的定格画面。先按暂停再回零=保持暂停态（内容与画面都
+        不动，用户明确的暂停优先）。OBS 动作走工作线程（与 panic/settings
+        同纪律，不占主线程）；state 收敛仅在动作成功时（与 note worker 同
+        款纪律——失败画面未动，不撒谎）。"""
         ctl, sync = self.ctl, self.sync
         if ctl is None:
+            return
+        if sync is not None and sync.video_state == "paused":
+            # 先按暂停再回零：保持用户明确的暂停态（内容与画面都不动）
             return
         if sync is not None and sync.background_holding():
             return

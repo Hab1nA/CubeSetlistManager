@@ -540,6 +540,7 @@ def test_daw_rewind_detection():
     calls = []
     app = types.SimpleNamespace(
         watch=_W(), q=_Q(), _vj_op_at=0.0,
+        sync=types.SimpleNamespace(mark_entry_end=lambda: None),
         _vj_reset_stage=lambda: calls.append(1))
     sg.App._on_full_position(app, 0.0)       # 42→0：DAW 回零
     assert calls == [1] and app.watch.set == [0.0]
@@ -678,6 +679,31 @@ def _wait(cond, sec=3.0):
             return True
         time.sleep(0.01)
     return False
+
+
+def test_rewind_keeps_background():
+    """播放中直接按回零：随后的断流不得把默认/循环背景暂停（回零是操作
+    停走带不是暂停）；先暂停再回零：保持暂停态、不动内容。"""
+    ctl = _ResetCtl({"videoDefault": "5"})
+    sync = mb.TransportSync(ctl)
+    sync.fallback_start("5.mp4")
+    sync.on_clock()
+    time.sleep(mb.CLOCK_TIMEOUT + 0.05)
+    sync.mark_manual()          # _transport_thread：手动动作先解除曲终窗
+    sync.mark_entry_end()       # 回零=操作停走带，重新标记保持背景
+    sync.poll()
+    assert ctl.pauses == 0 and sync.video_state == "playing"
+
+    ctl2 = _ResetCtl({"videoDefault": "5"})
+    sync2 = mb.TransportSync(ctl2)
+    sync2.set_state("paused")
+    sync2.current_video = "5.mp4"
+    sync2._fallback_active = True
+    app = types.SimpleNamespace(ctl=ctl2, sync=sync2, q=_Q())
+    sg.App._vj_reset_stage(app)
+    time.sleep(0.1)
+    assert ctl2.sets == [] and ctl2.stops == 0
+    assert sync2.video_state == "paused"
 
 
 def test_vj_reset_stage_keeps_loop():
