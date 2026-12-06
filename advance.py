@@ -13,6 +13,7 @@
 复位，位置回未知）；全停用 suppress_advance() 抑制本曲推进（不碰位置/三态）。
 on_position 在 winmm 回调线程，poll 在看门狗线程，与 TransportSync 同样
 只做记账级操作。"""
+import math
 import threading
 import time
 
@@ -198,7 +199,9 @@ def parse_end_beh(v):
             n = float(v[6:])
         except ValueError:
             return ("stop", 0.0)
-        return ("delay", min(END_BEH_MAX_DELAY, max(0.0, n)))
+        if not math.isfinite(n) or n < 0:
+            return ("stop", 0.0)   # nan/inf/负数=非法 → 默认播完停止
+        return ("delay", min(END_BEH_MAX_DELAY, n))
     return ("stop", 0.0)
 
 
@@ -210,8 +213,9 @@ def valid_end_beh(v):
         return True
     if v.startswith("delay:"):
         try:
-            float(v[6:])
-            return True
+            n = float(v[6:])
         except ValueError:
             return False
+        # nan/inf/负数不是合法输入（nan 会让 parse 静默变成 0 秒起播）
+        return math.isfinite(n) and 0.0 <= n <= END_BEH_MAX_DELAY
     return False

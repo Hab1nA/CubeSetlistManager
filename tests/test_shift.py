@@ -93,6 +93,7 @@ def _app(monkeypatch=None, plugins=None):
     app.cur_point_id = None
     app.cur = 0
     app.port = None                # _vj_cancel_transaction：无 C2 口=无操作
+    app.sync = None                # VJ 媒体链路不在本测范围
     app._load_lock = threading.Lock()
     app._load_gen = 0
     app._kb_warned, app._pre_warned = set(), set()
@@ -103,7 +104,7 @@ def _app(monkeypatch=None, plugins=None):
                  "_shift_step", "_shift_plan", "_shift_reachable",
                  "_shift_undo", "_shift_mark_ok", "_shift_report_blocked",
                  "_shift_report_done", "_on_kb_result", "_on_kb_msg",
-                 "_kb_preload", "_vj_cancel_transaction"):
+                 "_kb_preload", "_vj_cancel_transaction", "_vj_point_changed"):
         app.__dict__[name] = (lambda *a, _n=name, **kw:
                               getattr(sg.App, _n)(app, *a, **kw))
     if monkeypatch is not None:

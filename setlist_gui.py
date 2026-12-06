@@ -70,6 +70,18 @@ def _shift_why(inst, total):
     return "%s 全局移调 %+d 半音" % (inst, total)
 
 
+def _user_takeover(app, block=False):
+    """用户接管（走带/切换/DAW 侧回零/手动跟随/全停）：作废排队中的自动
+    推进（_advance 按代际丢弃）并设置/解除全停静场闩。自动起播不得调用
+    （否则会把全停闩清掉）。"""
+    app._user_seq = getattr(app, "_user_seq", 0) + 1
+    app._advance_pending = None
+    app._advance_pending_at = 0.0
+    app._advance_blocked = bool(block)
+    app._vj_default_pending = None   # 提交让路期间的默认上屏意图作废
+    app._vj_pending_settle = None
+
+
 def transport_blocked(action, tstate):
     """走带命令的状态互锁（UX 防误触守卫）：不看当前状态盲发会反向作用
     （已暂停按「暂停」、播放中按「播放/继续」、已停止按「停止/全停」）。
@@ -634,6 +646,7 @@ class App:
         threading.excepthook = self._thread_exc
         self.calls = stallguard.BoundedCallQueue(200)   # 跨线程 GUI 调用
         self.calls_urgent = collections.deque()  # 紧急调用（全停插队）
+        self.calls_advance = collections.deque()  # 自动推进（不丢，排在普通批后）
         self.pedal_hint, self.pedal_binds = pedal.load_binding(cfg)
         self.pedal_hid = pedal.load_hid(cfg)     # 蓝牙键盘型踩钉（HID 按键）
         self.pedal_device_hint, self.pedal_intercept = pedal.load_device_cfg(cfg)
@@ -852,11 +865,52 @@ class App:
                 and not self.ctl.apply_projector():
             self.q.put("VJ显示位置未恢复：%s" % self.ctl.last_error)
         sync = self.sync
+        # 代际在 blackout 检查**之前**快照：检查→OBS 往返窗里到达的
+        # 102/全停（stop_media 递增代际）必须能把补屏作废（R4）
+        gen = (getattr(self.ctl, "_media_gen", None)
+               if sync is not None else None)
         if sync is not None and not sync.blackout_active():
             target = mb.default_target(self.ctl.cfg)
-            if target and self.ctl.ensure_default_visible():
+            busy = [False]
+            if target and self.ctl.ensure_default_visible(
+                    guard_gen=gen, busy=busy):
+                if getattr(self.ctl, "_media_gen", None) != gen \
+                        or sync.blackout_active():
+                    return      # 补屏途中黑场/新意图已到：保持黑
+                if sync.manual_paused():
+                    # ensure 换切窗内用户按了暂停：上屏内容保持暂停
+                    # （fallback_start 会清 manual 位，必须先读再落态）
+                    sync.fallback_start(target)
+                    try:
+                        self.ctl.pause_default()   # 按 D 源名暂停，别冻新 cue
+                    except Exception:
+                        pass
+                    with sync._lock:
+                        if sync.current_video == target \
+                                and sync._fallback_active:
+                            sync.video_state = "paused"
+                            sync._manual_paused = True
+                    self.q.put("默认 VJ 已上屏（保持暂停）")
+                    return
+                if time.time() - getattr(sync, "_last_pulse", 0.0) \
+                        >= mb.CLOCK_TIMEOUT:
+                    sync.mark_entry_end()   # 走带停着补背景：断流不暂停
                 sync.fallback_start(target)
+                try:    # 重连换切窗内被 poll 暂停：补一次 PLAY 自愈
+                    if not sync.manual_paused() \
+                            and self.ctl.media_state() == \
+                            "OBS_MEDIA_STATE_PAUSED":
+                        self.ctl.resume_media()
+                except Exception:
+                    pass
                 self.q.put("默认 VJ 已上屏")
+            elif target and busy[0] and sync is not None:
+                # 提交在途让路：提交收尾后由 _watch 重试补屏（R1）
+                self._vj_default_pending = (
+                    target, False, getattr(sync, "_last_note", 0.0),
+                    getattr(self, "_user_seq", 0),
+                    getattr(self, "_panic_seq", 0),
+                    getattr(self.ctl, "_commit_ok_seq", 0))
 
     def _obs_autostart_effective(self):
         """OBS 自动拉起的生效值，三重门：obs.autoStart 独立配置 ∧
@@ -979,7 +1033,7 @@ class App:
                 self.ctl.cfg["autoStart"] = self._obs_autostart_effective()
                 self.sync = mb.TransportSync(self.ctl, on_event=self.q.put)
                 self.watch = advance.AdvanceWatch(
-                    on_finished=lambda: self.calls.put(self._advance),
+                    on_finished=self._on_watch_finished,
                     on_stop_transport=self._auto_stop_transport,
                     on_event=self.q.put,
                     clock_timeout=mb.CLOCK_TIMEOUT)
@@ -1350,13 +1404,23 @@ class App:
                 # 判定顺延一个网络超时；watch 判完推进后 sync 慢多少都无碍
                 self.watch.poll()
                 self.sync.poll()
+                self._vj_retry_pending()
                 # DAW 里自行停止（空格/panic）不会经过本程序的 _transport：
                 # 走带在播→停止的沿上取消 C2 预载事务，防 note-off 永不到达
                 # 导致事务悬置、下次 off 误提交（§5.2）
                 live_now = bool(self.watch is not None
                                 and self.watch.is_transport_live())
                 if was_live and not live_now:
-                    self._vj_cancel_transaction("走带停止取消")
+                    # 只取消停止沿之前已开启的事务（断流识别有 250ms 延迟，
+                    # 期间用户新按的 C2 预载不得被误杀）
+                    self._vj_cancel_transaction(
+                        "走带停止取消",
+                        before=getattr(self.sync, "_last_pulse", None))
+                    if self.sync is not None \
+                            and not self.sync.entry_end_pending():
+                        # 非曲终窗口的停=手动停/暂停：让路中的默认重试作废
+                        self._vj_default_pending = None
+                        self._vj_pending_settle = None
                 was_live = live_now
                 m = self.mtc
                 if m is not None and m.qf_seen:
@@ -1634,6 +1698,10 @@ class App:
 
     def _switch(self, i, via, play_after=False):
         """切到播放列表第 i 项；返回 False=没开始（越界/正忙/库缺项）。"""
+        if via != "自动":
+            _user_takeover(self)   # 用户切换/排队回放：作废排队推进
+        elif getattr(self, "_advance_blocked", False):
+            return False        # 全停后静场：自动切换一律拒绝（竞态兜底）
         self._delay_play_cancel()   # 新切换使在途延迟起播失效（含本次 delay 流程再重排）
         if not (0 <= i < len(self.pl_keys)):
             if via == "自动":
@@ -1688,14 +1756,16 @@ class App:
                 and (self.cur_song_path == entry["path"]
                      or self._project_name_unique(entry)):
             adopt = self.cur_song_path != entry["path"]
-            gen = None
+            # 每次 GOTO 切换都声明装载代际：连续快速切点时，早发出的
+            # finish 迟到不得把指针/槽位倒退覆写（同工程同路径时
+            # cur_song_path 守卫区分不出是哪一段）
+            with self._load_lock:
+                self._load_gen = getattr(self, "_load_gen", 0) + 1
+                gen = self._load_gen
             if adopt:
                 # 接续装载声明代际：GOTO/输出口补开在途时用户切走他曲，
                 # 迟到的 finish 不得把旧指针/槽位写回（跨工程分支靠
                 # cur_song_path 守卫，adopt 时它本就为空，须另立代际）
-                with self._load_lock:
-                    self._load_gen = getattr(self, "_load_gen", 0) + 1
-                    gen = self._load_gen
                 # 指针前移+挂 pending：tick 同拍（_pending_switch 回放先于
                 # _tick_banner）看到 want==name 且装载在途，不会抢跑式再
                 # 采纳把本次 gen 顶掉（复审 P1）
@@ -1719,7 +1789,8 @@ class App:
                 self.sync.mark_entry_end()
             threading.Thread(target=self._goto_worker,
                              args=(i, entry, play_after, was_live, adopt,
-                                   gen, getattr(self, "_delay_seq", 0)),
+                                   gen, getattr(self, "_delay_seq", 0),
+                                   via != "自动"),
                              daemon=True).start()
             return True
         if self.ctrl is None or not self.ctrl.switch_to(
@@ -1779,7 +1850,7 @@ class App:
             == song_name
 
     def _goto_worker(self, i, entry, play_after, was_live, adopt=False,
-                     gen=None, seq=None):
+                     gen=None, seq=None, user=True):
         """定位点切换（工作线程）：停走带→GOTO→主线程装载段区间。
         adopt=True=工程已在场但本程序记账为空（程序重启/上次切换超时/
         用户在 DAW 里手开）：同一收尾按条目重装载落账，不关开工程。
@@ -1794,14 +1865,22 @@ class App:
             self.ctrl.transport("stop")
         if adopt:
             self._shift_reset()     # 接续装载=换歌语义：旧工程移调不带过来
-        sent = self._goto_send(entry["point"]["start"], entry["display"])
+        cur_pos = self.mtc.position() if self.mtc is not None else None
+        if not adopt and self.cur_song_path == entry["path"] \
+                and self._goto_ack is None and cur_pos is not None \
+                and abs(cur_pos - entry["point"]["start"]) <= 0.1:
+            # 仅同工程且位置新鲜（无 GOTO 在途）才信「光标已在段头」：
+            # 跨工程/接续装载时 mtc 可能还是旧工程最后位置（切歌从不清
+            # Decoder），信它会跳过该发的定位
+            sent = True
+        else:
+            sent = self._goto_send(entry["point"]["start"], entry["display"])
 
         def finish():
             if sent is False:
                 return              # 定位没发出：光标未跳，切段坐标会误判
                 #   「已播完」触发自动切歌；保持旧状态，告警已由 _goto_send 记
-            if adopt and gen is not None \
-                    and gen != getattr(self, "_load_gen", 0):
+            if gen is not None and gen != getattr(self, "_load_gen", 0):
                 return              # 已被更新的切换/装载取代：不写回旧指针
             if (not (0 <= i < len(self.pl_keys))
                     or self.pl_keys[i] != points.pt_key(
@@ -1830,7 +1909,7 @@ class App:
                 # play 的回零会打回工程头；play 也不走 _point_play 二次
                 # GOTO（免重复定位与「未响应」误报）
                 threading.Thread(target=self._transport_thread,
-                                 args=("resume",), daemon=True).start()
+                                 args=("resume", user), daemon=True).start()
         self.calls.put(finish)
 
     def _goto_send(self, start, label):
@@ -1872,6 +1951,16 @@ class App:
         if time.time() - getattr(self, "_vj_op_at", 0.0) <= 1.5:
             return                      # 本软件动作（含 DAW 内部回零）引起
         self.q.put("DAW 回零 → 默认 VJ")
+        # DAW 侧回零=用户接管（新播放纪元）：作废排队推进并解除全停闩
+        _user_takeover(self)
+        # 回零=现场语义切换：在途 C2 预载事务作废（与软件回零/停止同口径，
+        # 规格 §2.2）；DAW 停止/暂停态回零没有 live→dead 边，必须在此收口
+        self._vj_cancel_transaction("回零取消")
+        if self.watch is not None:
+            # 回零=新播放纪元：清推进闩/到达闩（重播同一首才能再自动停/
+            # 推进），再把刚到的 0 位回灌给显示
+            self.watch.reset()
+            self.watch.on_full_position(pos)
         if self.sync is not None:
             # 回零属「操作停走带」：随后的断流保持循环/默认背景（先暂停
             # 再回零由 _vj_reset_stage 的 paused 门保持暂停）
@@ -1930,14 +2019,22 @@ class App:
         self._shift_reset()
         if entry["point"] is not None:
             # 定位点条目：时长=段区间（不动 durations/dur_src）；打开工程
-            # 后光标停在上次保存位，必须补 GOTO 到段起点
+            # 后光标停在上次保存位，必须补 GOTO 到段起点。定位未送达时
+            # 不能设段时长/推进（光标不在段头，首个 QF 就可能误判播完）。
+            # 同位跳过只用于同工程（_goto_worker）：这里刚开了新工程，
+            # mtc 还是旧工程最后位置，信它会漏掉该发的定位
+            sent = self._goto_send(entry["point"]["start"],
+                                   entry["display"])
+            if sent is False:
+                self.q.put("《%s》定位发送失败：保持旧状态，未改段坐标"
+                           % entry["display"])
+                return
             if self.watch is not None:
                 self.watch.reset()
                 self._reseed_landed(entry["point"]["start"])  # 同位不补帧
                 self.watch.set_duration(
                     entry["point"]["end"] - entry["point"]["start"],
                     entry["point"]["start"])
-            self._goto_send(entry["point"]["start"], entry["display"])
             self._finish_switch_common(entry, play_after, seq)
             return
         # 打开后再测一次时长；手动设定不被自动识别覆盖（需要时点「重新识别」）
@@ -1983,9 +2080,13 @@ class App:
             self.q.put(ui_text.MAP_LOADED_LOG % (entry["song_name"], counts))
         if play_after and (seq is None
                            or seq == getattr(self, "_delay_seq", 0)):
-            # 等待加载的循环放后台线程，别堵主线程的状态轮询
+            # 等待加载的循环放后台线程，别堵主线程的状态轮询。带本次切换的
+            # 条目 key（不是 self.cur 的现读值）：等待窗内它端 move/remove
+            # 把指针 remap 走时，不得替新指针起播
+            key = entry.get("key")
             self.calls.put(lambda: threading.Thread(
-                target=self._auto_play, daemon=True).start())
+                target=self._auto_play, args=(seq, key),
+                daemon=True).start())
             self.q.put("加载完成，自动开始播放")
         # 非自动播放分支不再收回焦点：daw_ctrl._switch 已还原操作前前台
         # （对抗复核：此处再 _regain_focus 会二次翻转，踩钉/手机触发的
@@ -2356,6 +2457,11 @@ class App:
         ctl = self.ctl
         if ctl is None:
             return
+        # 用户在设置页保存时刻的触发快照：retire_names/换切是慢 IO，
+        # 之后才取会漏掉往返期间完成的新 VJ 触发（默认会盖掉它）
+        sync0 = getattr(self, "sync", None)
+        t_mark = (getattr(sync0, "_last_note", 0.0)
+                  if sync0 is not None else 0.0)
         with self._obs_apply_lock:
             if mute is not None:
                 ctl.cfg["vjMute"] = mute
@@ -2375,6 +2481,22 @@ class App:
                             # 收敛，不得滞留 playing（复审 retire 缺口）。
                             # 非显式黑场：之后配置默认仍可补屏（规则1）
                             sync.converge_stopped()
+                        # 改名后新 D 源为空：有默认就按规则 1 立即补屏
+                        # （不能等下一次回零/触发；演出中保存改名即黑屏）
+                        target = mb.default_target(ctl.cfg)
+                        if target and sync is not None \
+                                and not sync.blackout_active():
+                            if time.time() - getattr(
+                                    sync, "_last_pulse", 0.0) \
+                                    >= mb.CLOCK_TIMEOUT:
+                                sync.mark_entry_end()   # 停走带补背景
+                            res = self._show_default_play(
+                                target, mark=t_mark)
+                            if res:
+                                self.q.put("媒体源已改名，默认 VJ 已上屏")
+                            elif res is not None and ctl.last_error:
+                                self.q.put("媒体源改名后默认 VJ 上屏失败：%s"
+                                           % ctl.last_error)
             mon_prev = None
             if mon is not None:
                 mon_prev = ctl.cfg.get("projectorMonitor", "") or ""
@@ -2444,6 +2566,10 @@ class App:
             self.ctl.cfg["videoDefault"] = old_default
             self.q.put("VJ 模式保存失败：%s" % e)
             return "保存失败：%s" % e
+        # 改档代际：每次调用都递增（含 default/目标槽位已不在播的情况）——
+        # 此前发出的 set_looping 线程必须被这次改档作废
+        self._vj_mode_seq = getattr(self, "_vj_mode_seq", 0) + 1
+        seq = self._vj_mode_seq
         cur = getattr(self.sync, "current_video", None) \
             if self.sync is not None else None
         if cur and self.sync.video_state in ("playing", "paused"):
@@ -2457,18 +2583,32 @@ class App:
                     # 被覆写成 playing 会冻死热开循环的复活路径（复审 R1）
                     self.sync.fallback_end()
                 if mode != "default":
+                    gen0 = getattr(ctl, "_media_gen", None)
+                    expect = (ctl.active_source_name()
+                              if hasattr(ctl, "active_source_name") else None)
 
                     def _apply():
-                        if not ctl.set_looping(mode == "loop"):
+                        # 锁内双重校验：代际（后发档位赢）+ 媒体代际 +
+                        # 在屏源名（期间换屏/默认上屏就不再写错源）
+                        if not ctl.set_looping(
+                                mode == "loop",
+                                guard=lambda: seq == getattr(
+                                    self, "_vj_mode_seq", 0)
+                                and getattr(ctl, "_media_gen", None) == gen0,
+                                expect_active=expect):
                             self.q.put("循环热应用未生效：%s" % ctl.last_error)
                     threading.Thread(target=_apply, daemon=True).start()
         if old_default != new_default:
-            self._apply_default_change(cur)
+            mark = (getattr(self.sync, "_last_note", 0.0)
+                    if self.sync is not None else None)
+            self._apply_default_change(cur, mark)
         return None
 
-    def _apply_default_change(self, cur):
+    def _apply_default_change(self, cur, mark=None):
         """默认槽位变更的落点（规则 1/7/8）：在播旧默认→热切新默认；
-        空屏且非显式黑场→立即补默认；其余→刷新默认源 D 的常驻预载。"""
+        空屏且非显式黑场→立即补默认；其余→刷新默认源 D 的常驻预载。
+        mark=用户改档时刻的 _last_note 快照（后台装载/改名往返期间的新
+        触发不得被默认上屏盖掉）。"""
         ctl, sync = self.ctl, self.sync
         if ctl is None:
             return
@@ -2478,17 +2618,22 @@ class App:
             if target and sync is not None \
                     and getattr(sync, "_fallback_active", False) \
                     and not ctl.default_for(cur):
-                if ctl.show_default():
-                    sync.fallback_start(target)
+                res = self._show_default_play(
+                    target, mark=mark)
+                if res:
                     self.q.put("默认 VJ 已切换")
-                else:
+                elif res is not None:
                     self.q.put("默认 VJ 切换失败：%s" % ctl.last_error)
             elif target and sync is not None and not sync.blackout_active() \
                     and sync.video_state == "stopped":
-                if ctl.show_default():
-                    sync.fallback_start(target)
+                if time.time() - getattr(sync, "_last_pulse", 0.0) \
+                        >= mb.CLOCK_TIMEOUT:
+                    sync.mark_entry_end()   # 走带停着补背景：断流不暂停
+                res = self._show_default_play(
+                    target, mark=mark)
+                if res:
                     self.q.put("默认 VJ 已上屏")
-                else:
+                elif res is not None:
                     self.q.put("默认 VJ 上屏失败：%s" % ctl.last_error)
             elif not ctl.refresh_default():
                 self.q.put("默认 VJ 预载失败：%s" % ctl.last_error)
@@ -3835,20 +3980,33 @@ class App:
             if skipped else ""))
         return {"ok": True, "loaded": len(live), "skipped": skipped}
 
-    def _auto_play(self):
+    def _auto_play(self, seq=None, key=None):
         """切换完成后自动播放：窗口标题出现≠加载完成——过早发播放键会被
         未就绪的 Cubase 吞掉（实测需再点一次）。等「正在加载」浮层消失
-        （至多等 45 秒）再发播放键。"""
+        （至多等 45 秒）再发播放键。seq=起播代际：等待期间任何走带动作/
+        停止/全停/新切换都会递增 _delay_seq，届时放弃起播（不得绕过全停）。
+        key=发起时的条目键：等待窗内 _adopt/位置对位改走指针后不得替他起播。"""
+        def _stale():
+            if seq is not None and seq != getattr(self, "_delay_seq", 0):
+                return True
+            return key is not None and (
+                self.cur is None or self.cur >= len(self.pl_keys)
+                or self.pl_keys[self.cur] != key)
+
         deadline = time.time() + 45
         while time.time() < deadline:
-            if self.cur is None:
-                return                      # 用户已手动切走
+            if self.cur is None or _stale():
+                return                      # 用户已手动切走/被打断
             loading = daw_ctrl.loading_windows()
             if not loading:
                 break
             time.sleep(0.5)
         # 回主线程执行：本方法跑在后台线程，_transport 会摸 Tk 状态
-        self.calls.put(lambda: self._transport("play"))
+        def go():
+            if _stale():
+                return                      # 浮层等待期间被停止/全停取代
+            self._transport("play", user=False)
+        self.calls.put(go)
 
     def _persist(self):
         # 串行化：并发写会踩同一个临时文件（Windows 上报错或写出交错内容）
@@ -3888,13 +4046,51 @@ class App:
         3）；非该窗口的走带中断才当手动暂停冻结一切（规则 5）。"""
         if self.sync is not None:
             self.sync.mark_entry_end()
-        self.calls.put(lambda: self._transport("stop"))
+        self.calls.put(lambda: self._transport("stop", user=False))
 
-    def _advance(self):
+    def _on_watch_finished(self):
+        """AdvanceWatch 判到曲终（看门狗线程）：同步补曲终标记再排队——
+        同一轮紧随其后的 sync.poll 因此不会把循环/默认背景当手动暂停；
+        「哪个条目播完」与全停代际随任务带走，排队窗口内的重对位/全停
+        不得张冠李戴。"""
+        u = getattr(self, "_user_seq", 0)     # 先取基线：mark 取锁窗内用户可接管
+        if self.sync is not None:
+            self.sync.mark_entry_end()
+        if self.watch is not None and not self.watch.fired():
+            # 窗口内回零/切换已把纪元 reset（_fired 清闩）：本次推进作废
+            return
+        i = self.cur
+        p = getattr(self, "_panic_seq", 0)
+        # 推进已判定、主线程尚未消费：对位 tick 不得在此期间改指针
+        # （cur 一变，排队的 _advance 会按条目守卫静默丢弃——段界漏推进）
+        self._advance_pending = (i, p)
+        self._advance_pending_at = time.time()
+        # 独立不可淘汰队列（排在普通 calls 之后）：普通 BoundedCallQueue 满会
+        # 丢最旧，曲终推进被丢=静默漏切歌；但不能借用全停 urgent 通道
+        # 抢到用户已排队动作之前
+        self.calls_advance.append(lambda: self._advance(i, p, u))
+
+    def _advance(self, ended_at=None, panic_seq=None, user_seq=None):
         """播完推进出口（AdvanceWatch 资格闩闭合后调用）：按当前条目自身的
         播完行为分发——每行=一个独立条目，行值管辖「本行播完→下一行」的
         过渡：默认（未设/非法）=播完停止；显式 stop=停止、next=切下一行
-        不起播、playnext=切并起播、delay=切+延迟起播。"""
+        不起播、playnext=切并起播、delay=切+延迟起播（0 秒=切并起播）。
+        ended_at=判完时的条目下标（非 None 时须与当前指针一致才推进，
+        防排队窗口先被位置重对位改走）；panic_seq=排队时的全停代际；
+        user_seq=排队时的用户接管代际（回零/走带/切换/全停都递增——排队
+        窗内用户已接管则本次推进作废）。"""
+        self._advance_pending = None
+        self._advance_pending_at = 0.0
+        if user_seq is not None \
+                and user_seq != getattr(self, "_user_seq", 0):
+            return                       # 排队后用户已接管：不推进
+        if getattr(self, "_advance_blocked", False):
+            return                       # 全停后静场：自动推进一律作废
+        if panic_seq is not None \
+                and panic_seq != getattr(self, "_panic_seq", 0):
+            return                       # 排队后发生过全停：推进作废
+        if ended_at is not None and self.cur != ended_at:
+            return                       # 指针已被重对位/他端改走
         if self.sync is not None:
             self.sync.mark_entry_end()   # 曲终窗口：循环背景不暂停（规则3）
         # 规则2：一遍停视频不得跨条目续播——条目结束即让位默认 VJ（含
@@ -3916,8 +4112,19 @@ class App:
             self.q.put("《%s》播完停止：按条目播完行为"
                        % (e["display"] if e else "未知条目"))
             return
+        if self.cur is not None and self.cur >= len(self.pl_keys) - 1:
+            # 末尾无下一行可推进：拖拽重排可能把带推进行为的行换到队尾
+            # （setend 已驳回的设置经 move 可达），运行时按播完停止收口
+            self.q.put("《%s》已是播放列表末尾：播完停止"
+                       % (e["display"] if e else "未知条目"))
+            return
         if kind == "delay":
-            if self._switch(i, "自动"):
+            if delay <= 0:
+                # 0 秒延迟=切并起播：走 _switch 的 play_after（等 GOTO
+                # 收尾后 resume）；Timer(0) 会先于 _goto_worker.finish
+                # 跑而按旧指针放弃（真机可达）
+                self._switch(i, "自动", play_after=True)
+            elif self._switch(i, "自动"):
                 self._schedule_delay_play(i, delay)
             return
         self._switch(i, "自动", play_after=(kind == "playnext"))
@@ -3976,12 +4183,16 @@ class App:
                 self.q.put("延迟起播放弃：间隔窗内暂停被接管")
             return
         self.q.put("延迟到时：等加载浮层消散后开始播放")
-        threading.Thread(target=self._auto_play, daemon=True).start()
+        threading.Thread(target=self._auto_play, args=(seq, key),
+                         daemon=True).start()
 
-    def _transport(self, action):
+    def _transport(self, action, user=True):
         if self.ctrl is None:
             self.q.put("服务未就绪：启动未完成")
             return
+        if not user and action in ("play", "resume") \
+                and getattr(self, "_advance_blocked", False):
+            return                      # 全停静场：自动起播不得把走带拉回来
         self._delay_play_cancel()   # 用户/自动走带动作接管：在途延迟起播失效
         ts = self._transport_state()
         if transport_blocked(action, ts):
@@ -3995,10 +4206,11 @@ class App:
                 return
             i = min(self.cur if self.cur is not None else 0,
                     len(self.pl_keys) - 1)
-            if self._switch(i, "自动加载", play_after=True):
+            if self._switch(i, "自动加载" if user else "自动",
+                            play_after=True):
                 return
-        threading.Thread(target=self._transport_thread, args=(action,),
-                         daemon=True).start()
+        threading.Thread(target=self._transport_thread,
+                         args=(action, user), daemon=True).start()
 
     def _pedal_action(self, action):
         """踩钉触发（MIDI CC 上升沿或 HID 按键）→ 功能分发（经 calls 队列
@@ -4057,6 +4269,12 @@ class App:
         if self.ctrl is None:
             self.q.put("服务未就绪：启动未完成")
             return
+        # 全停代际：已排队未执行的自动推进（_advance）不得在静场后切歌/起播
+        # 同步置阻塞闩：若看门狗恰已判定曲终但尚未读到代际，排队任务也
+        # 不能漏过（捕获顺序竞态，P2）；排队中的切换请求同属旧意图
+        _user_takeover(self, block=True)
+        self._pending_switch = None
+        self._panic_seq = getattr(self, "_panic_seq", 0) + 1
         self._delay_play_cancel()   # 全停=用户明确要静场：在途延迟起播一并作废
         skip_keys = self._transport_state() != "playing"
         ctl = self.ctl
@@ -4065,6 +4283,7 @@ class App:
             # C2 事务先杀：全停=静场，静音序列/2 秒核验窗内迟到的 C2 off
             # 不得把预载目标推上屏（原顺序排在核验之后=窗内可提交）
             self._vj_cancel_transaction("全停取消")
+            gen0 = getattr(ctl, "_media_gen", 0)
             if not skip_keys:
                 self.ctrl.panic()
                 time.sleep(2.0)         # 全停核验：停止落地+时码尾流排空
@@ -4100,14 +4319,20 @@ class App:
                 # 顺带熄掉 OBS 视频。绝不上主线程：stop_media=2 个 WebSocket
                 # 请求（各 5s 超时）且全程持 ctl._lock（与看门狗/音符线程
                 # 竞争），主线程直跑=全停按钮最坏卡 10s+（黑面+指令积压）
-                # 熄屏成功才 blackout 收敛（条件式）：失败保真旧态，置 stopped 反而让 poll 对在投画面失明。
-                # stop_media 自带一次代际递增；若期间音符 worker 已完成一次
-                # 新触发（又递增了），说明有更新的用户意图——收敛会把在播
-                # 画面记成 stopped 而 OBS 实际在播（UI 与画面分叉）
-                gen0 = getattr(ctl, "_media_gen", 0)
-                if ctl.stop_media() and self.sync is not None \
-                        and getattr(ctl, "_media_gen", gen0) == gen0 + 1:
-                    self.sync.blackout()
+                # 熄屏成功才 blackout 收敛（条件式）：失败保真旧态，置
+                # stopped 反而让 poll 对在投画面失明。gen0 在静音/核验窗
+                # 之前取：窗内用户发起的新回零/新触发（会改代际）优先于
+                # 这次迟到的熄屏，不得被全停收尾打黑。
+                if getattr(ctl, "_media_gen", gen0) != gen0:
+                    self.q.put("全停：检测到更新的播放意图，熄屏让路")
+                    return
+                if ctl.stop_media():
+                    self.q.put("全停：视频已熄灭")
+                    if self.sync is not None \
+                            and getattr(ctl, "_media_gen", gen0) == gen0 + 1:
+                        self.sync.blackout()
+                elif ctl.last_error:
+                    self.q.put("全停：视频熄屏未生效（%s）" % ctl.last_error)
             # 焦点收口在 daw_ctrl.panic 内（还原操作前前台）；skip_keys 路
             # 径没碰 DAW 焦点，不事后抢——本就未在播放时按全停不该把用户
             # 从当前窗口拽走
@@ -4118,12 +4343,12 @@ class App:
         if skip_keys:
             known = bool(self.clock_hint) and self.clock_port is not None
             self.q.put("全停：%s，走带命令跳过（状态未知不动作）；"
-                       "自动推进已抑制、视频已熄灭，如 DAW 仍在播放请手动"
-                       "停止"
+                       "自动推进已抑制，视频熄屏处理中，如 DAW 仍在播放"
+                       "请手动停止"
                        % ("本就未在播放" if known
                           else "时码未监听，走带状态未知"))
         else:
-            self.q.put("全停：走带已停，自动推进已抑制，视频已熄灭")
+            self.q.put("全停：走带已停，自动推进已抑制，视频熄屏处理中")
 
     def _apply_ports(self):
         """设置页改了端口名称后热切换监听（主线程调用；找不到新端口只记
@@ -4317,9 +4542,14 @@ class App:
         except Exception as e:
             self.q.put("联动端口自愈异常：%s" % _err(e))
 
-    def _transport_thread(self, action):
+    def _transport_thread(self, action, user=True):
         # 焦点收口在 daw_ctrl.transport 内（还原操作前前台，不再事后
         # 收回本软件——踩钉/手机触发时用户原窗口可能不是本软件）
+        if user:
+            _user_takeover(self)   # 用户走带动作：作废排队推进/解除全停闩
+        elif action in ("play", "resume") \
+                and getattr(self, "_advance_blocked", False):
+            return                      # 全停静场：自动起播一律放弃
         self._vj_op_at = time.time()   # 本软件走带动作：回零检测守卫窗
         if self.sync is not None:
             if action == "stop" and self.sync.entry_end_pending():
@@ -4340,6 +4570,10 @@ class App:
             self._vj_reset_stage()
             return
         ok = self.ctrl.transport(action)
+        if action == "play" and ok and self.watch is not None:
+            # 手动「开始」=新播放纪元：清掉上一遍的推进闩/到达闩，否则
+            # 自然播完后再点开始/继续，该曲不再自动停走带/推进
+            self.watch.reset()
         if action == "rewind":
             if ok and self.watch is not None:
                 self.watch.reset()  # 回零=停在零点：纪元复位让显示立即归零，
@@ -4361,8 +4595,10 @@ class App:
         ctl, sync = self.ctl, self.sync
         if ctl is None:
             return
-        if sync is not None and sync.video_state == "paused":
-            # 先按暂停再回零：保持用户明确的暂停态（内容与画面都不动）
+        if sync is not None and sync.video_state == "paused" \
+                and sync.manual_paused():
+            # 先按暂停再回零：保持用户明确的暂停态（内容与画面都不动）；
+            # 自动曲终暂停（manual_paused=False）继续走默认/熄屏清台
             return
         if sync is not None and sync.background_holding():
             return
@@ -4376,23 +4612,177 @@ class App:
             if sync is not None \
                     and getattr(sync, "_last_note", 0.0) != t_mark:
                 return
-            # 回零清台=用户最新意图，允许点亮黑场：不带代际守卫
-            if target and ctl.show_default():
-                if sync is not None:
-                    sync.fallback_start(target)
-                self.q.put("回零 → 默认 VJ 循环")
+            # 回零清台=用户最新意图，允许点亮黑场（此前已发生的熄屏不算更新
+            # 意图：代际快照在本次动作之后取；排队期间新到的触发/熄屏才作废）
+            if target:
+                res = self._show_default_play(target, allow_blackout=True,
+                                              mark=t_mark)
+                if res:
+                    self.q.put("回零 → 默认 VJ 循环")
+                    return
+                if res is None:
+                    return      # 更新的播放意图（显式触发/熄屏）已接管：不熄屏
+                err = ctl.last_error
+                if ctl.stop_media():
+                    if sync is not None:
+                        sync.converge_stopped()   # 画面已黑，状态面同步
+                    self.q.put("回零默认回落失败：%s，已熄屏" % err)
+                else:
+                    self.q.put("回零默认回落失败：%s，熄屏未生效:%s"
+                               % (err, ctl.last_error))
                 return
-            err = ctl.last_error if target else ""
             if ctl.stop_media():
                 if sync is not None:
                     sync.converge_stopped()
-                if target:
-                    self.q.put("回零默认回落失败：%s，已熄屏" % err)
-            elif target:
-                self.q.put("回零默认回落失败：%s，熄屏未生效:%s"
-                           % (err, ctl.last_error))
 
         threading.Thread(target=apply, daemon=True).start()
+
+    def _vj_retry_pending(self):
+        """C2 提交让路后的默认上屏重试（看门狗线程，100ms 一轮）：提交
+        收尾后补一次。提交失败时旧一遍停不得跨条目/回零续播（R2/R6）。"""
+        p = getattr(self, "_vj_default_pending", None)
+        if p is None:
+            return
+        ctl = self.ctl
+        if ctl is None:
+            return
+        target, keep, t_mark, u, pseq, ok_seq = p
+        sync = self.sync
+        if getattr(self, "_advance_blocked", False) \
+                or getattr(self, "_user_seq", 0) != u \
+                or getattr(self, "_panic_seq", 0) != pseq \
+                or (sync is not None and sync.blackout_active()):
+            # 请求之后用户接管/全停/黑场：旧意图作废，不能借重试点亮
+            self._vj_default_pending = None
+            self._vj_pending_settle = None
+            return
+        if sync is not None and not keep and sync.manual_paused():
+            # DAW 侧手动停/暂停（不走 _user_takeover）：旧默认意图作废，
+            # 不得借重试把用户刚冻住的背景重新拉起来（R5）。keep=True
+            # 是「手动暂停态换条目」的合法意图：暂停本来就是目标状态
+            self._vj_default_pending = None
+            self._vj_pending_settle = None
+            return
+        if getattr(ctl, "_commit_ok_seq", 0) != ok_seq:
+            # 期间有提交成功=新视频已上屏：那次提交是更晚的意图，丢弃
+            self._vj_default_pending = None
+            self._vj_pending_settle = None
+            return
+        if getattr(ctl, "commit_live", lambda: False)():
+            self._vj_pending_settle = None
+            return
+        now = time.time()
+        if getattr(self, "_vj_pending_settle", None) is None:
+            # 提交刚收尾：先等一个短窗让「提交成功」路径的 note_seen 落账
+            # （成功计数/ _last_note 变化→丢弃），只有失败/取消才在窗后重试
+            self._vj_pending_settle = now
+            return
+        if now - self._vj_pending_settle < 0.2:
+            return
+        self._vj_pending_settle = None
+        self._vj_default_pending = None
+        if sync is not None and getattr(sync, "_last_note", 0.0) != t_mark:
+            return                  # 提交成功/新 VJ 触发：归它
+        threading.Thread(target=lambda: self._show_default_play(
+            target, keep_paused=keep, allow_blackout=False, mark=t_mark),
+            daemon=True).start()
+
+    def _show_default_play(self, target, keep_paused=False,
+                           allow_blackout=False, mark=None):
+        """默认 VJ 上屏统一口（规则 1/2/6/7/8）：先把 sync 落成回落态，再
+        动 OBS——poll 的暂停分支不会在换切窗口把刚上屏的 D 冻住；换切期间
+        若被 poll 暂停且不是用户暂停则补一次 PLAY 自愈；失败还原状态面
+        （画面未动不撒谎）。返回 True=已上屏 / False=失败 / None=被更新
+        的播放意图（显式触发/熄屏递增代际）或有效 C2 提交在途作废——调用
+        方不得再按失败兜底熄屏，否则会把新意图的新画面黑掉。
+        keep_paused=上屏后立即暂停（手动暂停态换条目的 R2 让位：内容换新、
+        暂停保持）；allow_blackout=回零清台是用户最新意图，允许点亮黑场；
+        mark=调用方检查时的 _last_note 快照（调用方检查→本函数之间完成的
+        新触发必须作废本次默认上屏）。"""
+        ctl, sync = self.ctl, self.sync
+        if ctl is None:
+            return False
+        self._vj_default_pending = None     # 新请求取代旧的重试意图
+        self._vj_pending_settle = None
+        gen = getattr(ctl, "_media_gen", None)   # 先于黑场检查快照
+        u = getattr(self, "_user_seq", 0)
+        p = getattr(self, "_panic_seq", 0)
+        ok_seq = getattr(ctl, "_commit_ok_seq", 0)
+        if sync is not None and not allow_blackout \
+                and sync.blackout_active():
+            return None            # 显式黑场优先：不抢先上屏（R4）
+        if mark is not None and sync is not None \
+                and getattr(sync, "_last_note", 0.0) != mark:
+            return None            # 调用方之后已有新触发：归它
+        prev = None
+        t_mark = mark if mark is not None else (
+            getattr(sync, "_last_note", 0.0) if sync is not None else 0.0)
+        if sync is not None:
+            with sync._lock:
+                prev = (sync.video_state, sync.current_video,
+                        sync._fallback_active, sync._manual_paused,
+                        sync._end_stop_at)
+            sync.fallback_start(target)    # 状态先行：含 _manual_paused 清位
+        busy = [False]
+        ok = ctl.show_default(guard_gen=gen, busy=busy, pause=keep_paused)
+        if not ok:
+            # 有效提交在途时任何默认上屏失败都按「让路」：屏上可能正是
+            # 提交中新开的视频，按业务失败兜底会把它熄掉；提交失败后
+            # 回落看守会重试（文件真缺则下一拍按业务失败收敛）
+            superseded = (getattr(ctl, "_media_gen", None) != gen
+                          or busy[0]
+                          or getattr(ctl, "commit_live",
+                                     lambda: False)())
+            if sync is not None:
+                with sync._lock:
+                    # 只在状态面仍是我们刚落的回落态时还原——期间新触发
+                    # 的 note_playing / poll 的暂停已改现场则不得覆盖
+                    if (sync.video_state == "playing"
+                            and sync._fallback_active is True
+                            and sync.current_video == target):
+                        (sync.video_state, sync.current_video,
+                         sync._fallback_active, sync._manual_paused,
+                         sync._end_stop_at) = prev
+            if busy[0] and sync is not None:
+                # 有效提交让路：记住意图（连同用户/全停代际与提交成功计数），
+                # 提交失败/取消后由 _watch 重试一次；成功则丢弃
+                self._vj_default_pending = (target, keep_paused, t_mark,
+                                            u, p, ok_seq)
+            return None if superseded else False
+        if sync is not None:
+            if not allow_blackout and sync.blackout_active():
+                # 补屏往返期间 102/全停到达：状态面归黑，并撤掉可能刚被
+                # 本函数重新打开的 D（否则黑场被默认盖到下一次信号）
+                sync.blackout()
+                try:
+                    ctl.stop_media()
+                except Exception:
+                    pass
+                return None
+            if keep_paused:
+                # pause 已在 show 的 ctl 锁内按 D 源名完成（不会打到
+                # 之后换上的新 cue）；这里只落状态面
+                with sync._lock:
+                    if sync.current_video == target and sync._fallback_active:
+                        sync.video_state = "paused"
+                        sync._manual_paused = True
+                self._vj_default_pending = None
+                return True
+            try:
+                with sync._lock:
+                    # 只自愈「换切窗被 poll 冻住」这一种：用户手动暂停
+                    # （manual_paused）期间不得把暂停解除（R5）；状态面
+                    # 已被新触发改走也不抢
+                    ours = (sync.video_state == "playing"
+                            and sync._fallback_active
+                            and sync.current_video == target
+                            and not sync._manual_paused)
+                if ours and ctl.media_state() == "OBS_MEDIA_STATE_PAUSED":
+                    ctl.resume_media()     # 换切窗内被 poll 暂停：自愈
+            except Exception:
+                pass
+        self._vj_default_pending = None
+        return True
 
     def _vj_leave_entry(self):
         """换条目（换歌/切定位点/换工程）时，上一条目的一遍停视频不跨段
@@ -4400,10 +4790,14 @@ class App:
         循环本就跨段保持）。不清一遍停视频则曲终暂停在最后一帧的旧视频
         会等下一曲恢复走带后续播尾巴，默认背景迟迟不上屏（真机 12-05：
         视频长度≈曲长时每次都命中）。走默认源预载换切（规则 7/8），OBS
-        动作在工作线程，不占调用线程。"""
+        动作在工作线程，不占调用线程。先暂停再切条目=保持暂停（R5）。"""
         ctl, sync = self.ctl, self.sync
-        if ctl is None or sync is None or not sync.one_shot_playing():
+        if ctl is None or sync is None:
             return
+        manual_paused = (sync.video_state == "paused"
+                         and sync.manual_paused())
+        if not sync.one_shot_playing():
+            return          # 回落中的默认/循环槽位本就跨段保持
         target = mb.default_target(ctl.cfg)
         if not target:
             return
@@ -4419,23 +4813,31 @@ class App:
             if getattr(sync, "_last_note", 0.0) != t_mark \
                     or seq != getattr(self, "_vj_leave_seq", 0):
                 return
-            if ctl.show_default():
-                sync.fallback_start(target)
+            # 手动暂停：内容也要让位（旧一遍停不得跨条目），但保持暂停
+            res = self._show_default_play(target,
+                                          keep_paused=manual_paused,
+                                          mark=t_mark)
+            if res:
                 self.q.put("换条目 → 默认 VJ 循环")
-            else:
+            elif res is not None:
                 self.q.put("换条目默认回落失败：%s" % ctl.last_error)
 
         threading.Thread(target=apply, daemon=True).start()
 
-    def _vj_cancel_transaction(self, why):
+    def _vj_cancel_transaction(self, why, before=None):
         """C2 预载事务取消（停止/回零/全停/换工程/熄屏同源）：不让
-        迟到的 C2 off 把旧目标推上屏，也不让 C2 卡在按住态。"""
+        迟到的 C2 off 把旧目标推上屏，也不让 C2 卡在按住态。
+        before=走带停止沿时戳：沿之后才开的新事务不取消（断流识别延迟
+        内的合法新预载）。"""
         port = self.port
         fn = getattr(port, "_on_note", None) if port is not None else None
         cb = getattr(fn, "cancel_transaction", None)
         if cb is not None:
             try:
-                cb(why)
+                if before is None:
+                    cb(why)
+                else:
+                    cb(why, before=before)
             except Exception as e:
                 self.q.put("C2 事务取消异常：%s" % _err(e))
 
@@ -4591,16 +4993,29 @@ class App:
         成批重复，只执行最后一次）。"""
         self._hb = time.monotonic()     # 喂看门狗心跳
         self._stack_sent.feed()         # 续 C 级栈哨兵计时窗
-        while self.calls_urgent:
-            self._run_call(self.calls_urgent.popleft())
-        batch = []
-        while True:
-            try:
-                batch.append(self.calls.get_nowait())
-            except queue.Empty:
+        # 执行普通批期间用户动作可能刚入队：多排两轮再执行自动推进，
+        # 保证「更早入队的用户动作」不输给曲终推进（乱序=自动抢切/起播）
+        for _ in range(3):
+            while self.calls_urgent:
+                self._run_call(self.calls_urgent.popleft())
+            batch = []
+            while True:
+                try:
+                    batch.append(self.calls.get_nowait())
+                except queue.Empty:
+                    break
+            if not batch:
                 break
-        for fn in stallguard.coalesce(batch, {"_persist_web_remote"}):
-            self._run_call(fn)
+            for fn in stallguard.coalesce(batch, {"_persist_web_remote"}):
+                self._run_call(fn)
+        # 自动推进最后执行：独立 deque 不可淘汰。只有普通/紧急队列确实
+        # 清空才跑——三轮预算耗尽仍有积压（回调继续入队/用户新动作）时
+        # 留到下一周期，不能让推进反超更早入队的用户动作
+        if self.calls_urgent or not self.calls.empty():
+            self.root.after(50, self._drain_calls)
+            return
+        while self.calls_advance:
+            self._run_call(self.calls_advance.popleft())
         self.root.after(50, self._drain_calls)
 
     def urgent(self, fn):
@@ -4682,6 +5097,14 @@ class App:
                 and not (isinstance(pend, tuple)
                          and pend[0] == cur_e["path"]))
 
+    def _vj_point_changed(self):
+        """条目/段指针变更的 VJ 收口（adopt/手动跟随/按位置重对位共用）：
+        上一条目的一遍停视频让位默认（规则2）。不补曲终标记——本方法
+        多为纯指针记账（播放中按位置对位/空档重选），曲终标记只由真正
+        的条目结束路径打，否则随后的手动停止会被误当曲终、背景不冻结（R5）。"""
+        if self.sync is not None:
+            self._vj_leave_entry()
+
     def _adopt_entry(self, i, key, e):
         """按已指对的条目落位并异步装载（tick 装载缺失补、裸条目快路径
         共用）：清槽+代际、作废旧工程段坐标、预载名对齐。不动时长——
@@ -4692,16 +5115,18 @@ class App:
             self.cur_point_id = None
             self._load_gen = getattr(self, "_load_gen", 0) + 1
             gen = self._load_gen
-        if e["point"] is not None and self.watch is not None \
-                and self.cur_song_path != e["path"]:
-            self.watch.reset()               # 跨工程采纳：旧工程绝对
-            self.watch.set_duration(0, 0.0)  # 秒立即作废——装载 IO 窗
-            #   口（网络盘秒级）内不得拿旧位置参与新工程对位/显示
+        if self.watch is not None and self.cur_song_path != e["path"]:
+            # 跨工程采纳：旧工程绝对秒立即作废——装载 IO 窗口（网络盘
+            # 秒级）内不得拿旧位置参与新工程对位/显示；裸条目同样要清
+            # （旧时长会让新工程首个 QF 立即误判播完）
+            self.watch.reset()
+            self.watch.set_duration(0, 0.0)
         self._adopt_pending = (e["path"], gen)   # 装载在途去重（见 tick）
         self._adopted_load(key, gen)
         # 手动跟随也是「当前条目」变更：cue 带错歌名=谱面放错，预载
         # 与切歌路径同口径（定位点条目=点名）
         _score_preload(self, _score_name(e))
+        self._vj_point_changed()     # 旧条目一遍停让位默认（规则2）
 
     def _adopt(self, name, changed=True):
         """手动跟随：Cubase 里的工程被人工变更（横幅发现标题对不上指针）
@@ -4714,6 +5139,9 @@ class App:
         「工程没变、只是播放列表被编辑」被调到，那时不得动移调。"""
         if not self.pl_keys:
             return
+        if changed:
+            # DAW 里手开工程=用户接管：作废排队推进并解除全停闩
+            _user_takeover(self)
         cur_e = (self._resolve_entry(self.pl_keys[self.cur])
                  if self.cur is not None and self.cur < len(self.pl_keys)
                  else None)
@@ -4839,6 +5267,7 @@ class App:
         self.watch.set_duration(e["point"]["end"] - e["point"]["start"],
                                 e["point"]["start"])
         self._reload_entry_slots(e)
+        self._vj_point_changed()
         if not self.watch.is_transport_live():
             self.q.put("%s：《%s》" % (why, e["display"]))
 
@@ -4859,15 +5288,23 @@ class App:
         if pos is None or self.watch is None or not self.pl_keys \
                 or self._goto_ack is not None:
             return False
+        if getattr(self, "_advance_pending", None) is not None:
+            # 曲终推进已排入独立不可淘汰队列：指针暂不重选（只有 _advance 执行/
+            # 用户接管会清 pending，无需时间兜底）
+            return False
         w = self.watch
         if w.armed and not w.fired() and w.duration > 0 \
                 and w.played() >= w.duration \
                 and (w.is_transport_live() or w.since_live() <= 0.5):
             return False    # 播过段尾且 QF 刚断（≤0.5s 缓冲）：停止→确认→
-            #   推进协议在途（含 3 次停止重试窗），段界归属自动推进——此
-            #   刻换段坐标会把「停止→已播 0 秒不切换」打成 tick/poll 相位
-            #   赌局的随机死锁。缓冲盖住 live 翻假到 _goto_ack 置位的交接
-            #   缝（poll 100ms + calls 50ms）；停止拖拽 since_live 大，不拦
+            #   推进协议在途（含 3 次停止重试窗）——此刻换段坐标会把
+            #   「停止→已播 0 秒不切换」打成 tick/poll 相位赌局的随机死锁。
+            #   缓冲盖住 live 翻假到 _goto_ack 置位的交接缝（poll 100ms +
+            #   calls 50ms）；闩闭合（_fired）后的排队窗由 _advance_pending
+            #   单独挡（全停抑制时指针仍可自由移动）
+        # 推进闩闭合后仍可能「已判定、未消费」：_on_watch_finished 已置
+        # pending，_advance 消费即清——此窗内指针不得改（否则排队任务
+        # 按条目守卫静默丢弃，段界漏推进）
         cur_e = (self._resolve_entry(self.pl_keys[self.cur])
                  if self.cur is not None and 0 <= self.cur < len(self.pl_keys)
                  else None)
@@ -4901,6 +5338,7 @@ class App:
             if j != self.cur:
                 self.cur = j
                 w.set_duration(0, 0.0)          # 空档：推进暂闭（注③）
+                self._vj_point_changed()        # 旧段一遍停让位默认（规则2）
                 if not w.is_transport_live():
                     self.q.put("空档对位：《%s》" % e["display"])
                 return True
@@ -4910,6 +5348,7 @@ class App:
         if self.cur is not None:                # ④位置在全部起点之前
             self.cur = None
             w.set_duration(0, 0.0)
+            self._vj_point_changed()        # 旧段一遍停让位默认（规则2）
             if not w.is_transport_live():
                 self.q.put("位置在《%s》全部定位点之前：指针置空" % name)
             return True

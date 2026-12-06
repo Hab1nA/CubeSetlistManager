@@ -47,13 +47,18 @@ POLL_SEC = 0.1         # 看门狗轮询间隔
 NOTE_SUPPRESS = 0.2    # 音符到达后此窗口内不恢复旧视频（磁吸对齐音符起播时，切换归音符管）
 FALLBACK_PROBE_SEC = 0.4   # 默认回落 ENDED 探测节流：未节流时每个轮询
                            # （100ms）都会发一次 GetMediaInputStatus
-ENTRY_END_GRACE = 2.0      # 曲终自动停标记的过期门：标记后走带仍持续播放
+ENTRY_END_GRACE = 4.0      # 曲终自动停标记的过期门：标记后走带仍持续播放
                            # 超过这么久=停走带指令没生效（不是正常曲终），
-                           # 清标记。曲间空档无论多长都保持（默认/循环背景
-                           # 要一直在屏，旧 3s TTL 会在长空档里误暂停背景）
+                           # 清标记。> AdvanceWatch 的 3s 停走带重试间隔，
+                           # 慢停不会被误清；曲间空档无论多长都保持
 # C4(72) → 1.mp4，向上每个音顺延：C#4(73) → 2.mp4 … F6(101) → 30.mp4
 NOTE_MAP = {n: "%d.mp4" % (n - 71) for n in range(72, 102)}
 NOTE_MAP[102] = None  # F#6 → 熄屏
+# 源「已无可播画面」的媒体态：ENDED=播完、STOPPED=被外力停掉、
+# ERROR=起不来。回落/暂停判定都按这组处理（STOPPED 只会在换切锁定后
+# 稳定出现，不会把换切中途的瞬态误判成结束）
+MEDIA_DONE = ("OBS_MEDIA_STATE_ENDED", "OBS_MEDIA_STATE_STOPPED",
+              "OBS_MEDIA_STATE_ERROR")
 # 预载事务键 C2(48)：C2 on 开事务 → 事务内槽位音符选定唯一目标装载到
 # 隐藏侧 → C2 off 提交上屏（首帧 READY 才交换）；无 C2 时槽位音符=旧
 # 行为直接触发。熄屏(102) 不受修饰。完整规则与工程写法见
@@ -784,7 +789,9 @@ class TransportSync:
     def fallback_start(self, target):
         """默认回落起播（ENDED 看守/回零收敛共用）：playing+回落旗标——
         poll 的走带暂停豁免判旗标（该槽位自身 loop 标记 False，loop_for
-        判不到它）。"""
+        判不到它）。不碰曲终标记：该标记只由真正的条目结束路径
+        （mark_entry_end）打——把「此刻无脉冲」当曲终会把手动停止伪装成
+        曲终窗口，循环/默认背景在手动停止后反而继续播（规则5）。"""
         with self._lock:
             self.current_video = target
             self.video_state = "playing"
@@ -828,10 +835,11 @@ class TransportSync:
         with self._lock:
             enabled, live = self._enabled, (
                 time.time() - self._last_pulse < CLOCK_TIMEOUT)
-        self._default_fallback()   # 回落看守先于暂停判定：走带恰在视频播完
-        #   的同一拍停也不丢回落（先暂停会把 ENDED 源记成 paused、看守
+        res = self._default_fallback()   # 回落看守先于暂停判定：走带恰在视频播完
+        #   的同一拍停也不丢回落（先暂停会把结束源记成 paused、看守
         #   只认 playing）；看守不依赖走带跟随（无时钟工程的 VJ 触发同样
         #   需要默认回落），放在 enabled 门外
+        fell_back = res == "fallback"
         if not enabled:
             return
         if not live and self.video_state == "playing":
@@ -842,11 +850,15 @@ class TransportSync:
             if (self._fallback_active or self.ctl.loop_for(self.current_video)) \
                     and end_stop:
                 return
+            if fell_back:
+                # 本拍刚从结束态补上默认：这是「播完」不是用户暂停沿，
+                # 不能马上把它冻在第一帧（下一拍仍无曲终标记才按暂停处理）
+                return
             # ENDED 源绝不能发 PAUSE：真机实测（2026-12-05）OBS 会把播完
             # 的源从 0 重新装载并暂停，走带恢复时整段旧视频重播到新歌上、
             # 默认 VJ 也被这枚「假 paused」拦住。按播完路收尾（默认回落/
             # 黑场收敛），画面保持清黑而不是悄悄回到第一帧。
-            if self.ctl.media_state() == "OBS_MEDIA_STATE_ENDED":
+            if self.ctl.media_state() in MEDIA_DONE:
                 self._default_fallback(force=True)
                 return
             with self._lock:
@@ -855,13 +867,28 @@ class TransportSync:
                 # 自愈）。默认回落不再豁免——规则5：手动暂停连它一起冻结。
                 if self.video_state != "playing":
                     return
+                cur, t_note = self.current_video, self._last_note
             if self.ctl.pause_media():
-                self.set_state("paused")
                 with self._lock:
-                    # 非曲终窗口=手动暂停：循环/默认背景在走带恢复前
-                    # 不得被豁免自动复活（规则5）
-                    self._manual_paused = not end_stop
-                self.on_event("走带暂停 → 视频已暂停")
+                    # 网络往返期间新触发/黑场可能已改现场（换侧、note_playing、
+                    # blackout）：pause 可能打到了新视频。条件翻牌 + 事后
+                    # 双查，别把"OBS 在播而软件记暂停"的撕裂态写进去。
+                    changed = (self.video_state != "playing"
+                               or self.current_video != cur
+                               or self._last_note != t_note)
+                    if not changed:
+                        self.video_state = "paused"
+                        # 非曲终窗口=手动暂停：循环/默认背景在走带恢复前
+                        # 不得被豁免自动复活（规则5）
+                        self._manual_paused = not end_stop
+                if changed:
+                    # 迟到的 pause 打到了新的在播源：补一次 PLAY 自愈
+                    with self._lock:
+                        heal = self.video_state == "playing"
+                    if heal:
+                        self.ctl.resume_media()
+                else:
+                    self.on_event("走带暂停 → 视频已暂停")
         elif self.video_state == "paused" and (
                 live or (not self._manual_paused and (
                     self._fallback_active
@@ -872,51 +899,90 @@ class TransportSync:
                 "默认回落" if self._fallback_active else "循环槽位"))
 
     def _default_fallback(self, force=False):
-        """默认 VJ 回落看守 + ENDED 状态收敛：一遍停视频播完（OBS
-        clear_on_media_end 已把画面清黑）后自动切到默认槽位循环，把
-        「黑屏等下一条触发」填成默认画面；未设默认时也要收敛 stopped
-        ——否则 OBS 已黑而页面恒显「播放中」（复查缺口 #4）。只认
-        playing 态——熄屏/全停/回零收敛置 stopped 天然抑制（显式熄屏
-        优先于回落），暂停定格也不抢；循环槽位永不 ENDED、不经此路。
-        探测按 FALLBACK_PROBE_SEC 节流（每 100ms 轮询一次会白烧
-        10 RPC/s，还会拉长看门狗与其它 OBS 动作的锁等待）；force=走带
-        停止沿的 ENDED 已由调用方确认，跳过节流立即收尾（不让黑场多等
-        一拍、也不把 ENDED 源交给 PAUSE）。"""
+        """默认 VJ 回落看守 + 状态收敛：一遍停视频播完/被停/起不来
+        （MEDIA_DONE）后自动切到默认槽位循环，把「黑屏等下一条触发」填成
+        默认画面；未设默认时也要收敛 stopped——否则 OBS 已黑而页面恒显
+        「播放中」（复查缺口 #4）。只认 playing 态——熄屏/全停/回零收敛置
+        stopped 天然抑制（显式熄屏优先于回落），暂停定格也不抢；循环槽位
+        正常不经此路。默认自身在屏时也自检（looping 丢失/被外力停掉即原地
+        重起循环，不等下一次断流）。探测按 FALLBACK_PROBE_SEC 节流（每
+        100ms 轮询一次会白烧 10 RPC/s，还会拉长看门狗与其它 OBS 动作的
+        锁等待）；force=调用方已确认源结束（走带停止沿/恢复沿），跳过节流
+        与循环槽位门立即收尾（不让黑场多等一拍、也不把结束源交给 PAUSE）。
+
+        返回：'fallback'=回落已接管 / 'converged'=无默认已收敛 stopped /
+        'declined'=让路（提交在途/更新意图/实况已非结束/循环槽位）。
+        调用方据此决定要不要再收敛——无条件 converge 会盖掉刚完成的
+        新触发或提交在途的现场（P1）。"""
         now = time.time()
         if not force and now - getattr(self, "_fallback_probe_at", 0.0) \
                 < FALLBACK_PROBE_SEC:
-            return
+            return "declined"
         with self._lock:
-            if self.video_state != "playing" or self._fallback_active:
-                return
+            if self.video_state != "playing":
+                return "declined"
             cur, t_note = self.current_video, self._last_note
-        if self.ctl.loop_for(cur):
-            return          # 循环槽位永不 ENDED：不探测（误报也不收敛）
+            fb = self._fallback_active
+        self._fallback_probe_at = now
+        if fb:
+            # 在屏默认源自检：looping 丢失/被外力停掉后画面会停在黑场，
+            # 不等到下一次走带断流——原地重起循环（规则1/3）。show_default
+            # 会重下发源设置，顺带把被改掉的 looping 修回来
+            gen = getattr(self.ctl, "_media_gen", None)   # 先于 media_state
+            if self.ctl.media_state() not in MEDIA_DONE:
+                return "declined"
+            target = default_target(self.ctl.cfg)
+            busy = [False]
+            if target and self.ctl.show_default(guard_gen=gen, busy=busy):
+                with self._lock:
+                    if (self.video_state != "playing"
+                            or self.current_video != cur
+                            or self._last_note != t_note):
+                        return "declined"   # 往返期间新触发已接管：归它
+                self.fallback_start(target)
+                self.on_event("默认 VJ 停在片尾 → 已重起循环")
+                return "fallback"
+            if busy[0] or getattr(self.ctl, "_media_gen", None) != gen:
+                return "declined"   # 提交在途/更新意图：让路，下一拍再试
+            # 业务失败（默认文件缺失/坏文件/断连）：收敛并报错，免 0.4s
+            # 重试风暴（与普通回落失败同口径）
+            self.converge_stopped()
+            self.on_event("默认 VJ 重起失败：%s" % self.ctl.last_error)
+            return "converged"
+        if getattr(self.ctl, "commit_live", lambda: False)():
+            # C2 提交在途（开新侧到收尾）：回落让路——否则 _sync_active_
+            # from_scene 会把刚开的新侧关回、finish 记账错位
+            return "declined"
+        if not force and self.ctl.loop_for(cur):
+            # 循环槽位正常永不结束：不探测（误报也不收敛）；force=调用方
+            # 已确认结束（循环标记丢失的异常态）时照常回落
+            return "declined"
         target = default_target(self.ctl.cfg)
         # C2 待提交目标不再挡住回落：默认视频有专用源 D，回落走 D 的预载
         # 换切，不碰隐藏视频侧的 C2 目标（规则 1/2/7）。
-        self._fallback_probe_at = now
         # 代际快照必须在 media_state **之前**取（对抗审查 P2）：media_state
         # 与 stop_media 同持 ctl._lock 串行——快照后完成的熄屏必被守卫拦下；
-        # 快照前已完成的熄屏则 media_state 读到的是停后态（≠ENDED）直接返回。
+        # 快照前已完成的熄屏则 media_state 读到的是停后态（非结束）直接返回。
         # 若放在双查之后取，「双查→快照」窗里完成的熄屏会拿到新代际放行，
         # 黑场后默认视频重新上屏（复查缺口 #1）
         gen = getattr(self.ctl, "_media_gen", None)
-        if self.ctl.media_state() != "OBS_MEDIA_STATE_ENDED":
-            return
+        if self.ctl.media_state() not in MEDIA_DONE:
+            return "declined"
         with self._lock:
             # 双查：查 OBS 的往返期间新触发/熄屏可能已改现场——迟到的回落
             # 不得盖掉更新的意图（_last_note 在音符到达即记，早于 worker
             # 的 set_media）
             if (self.video_state != "playing" or self.current_video != cur
                     or self._last_note != t_note):
-                return
+                return "declined"
         if target is None:
             # 无默认：画面已黑，收敛状态面（条件翻牌，迟到写不盖新现场）
             if self._set_state_if("playing", "stopped"):
                 self.on_event("视频播完 → 已黑场（未设默认 VJ）")
-            return
-        if self.ctl.show_default(guard_gen=gen):
+                return "converged"
+            return "declined"
+        busy = [False]
+        if self.ctl.show_default(guard_gen=gen, busy=busy):
             # show_default 的网络往返期间新触发/回零清台可能已改现场
             # （双查之后到达的迟到者）：复验磁吸窗（触发意图已记）与
             # 状态面（blackout 等非音符写者）——只拦回落旗标落账。
@@ -925,21 +991,21 @@ class TransportSync:
                 if (self._last_note != t_note
                         or self.video_state != "playing"
                         or self.current_video != cur):
-                    return
+                    return "declined"
             self.fallback_start(target)
             self.on_event("视频播完 → 默认 VJ 循环")
-        elif getattr(self.ctl, "_media_gen", None) != gen:
-            # 代际作废=黑场/取消优先，静默让路（收敛归熄屏路径；取消时
-            # 视频仍在播不得误 blackout）。ponytail: 真失败后恰被第三方
-            # 递增代际（如改名 retire）会漏报漏收敛——窄组合，升级路径=
-            # set_media 返回可区分的作废哨兵
-            return
-        else:
-            # 默认文件缺失/断连：收敛 stopped 免百毫秒级重试风暴（画面
-            # 本已黑/定格），失败原因浮 last_error。非显式黑场（不置
-            # blackout 标记）：修好默认文件后规则1的补屏仍可生效。
-            self.converge_stopped()
-            self.on_event("默认 VJ 回落失败：%s" % self.ctl.last_error)
+            return "fallback"
+        if busy[0] or getattr(self.ctl, "_media_gen", None) != gen \
+                or getattr(self.ctl, "commit_live", lambda: False)():
+            # 提交在途=让路（不是业务失败，收敛会把刚上屏的画面记错）；
+            # 代际作废=黑场/取消/更新触发优先，收敛归熄屏路径
+            return "declined"
+        # 默认文件缺失/断连：收敛 stopped 免百毫秒级重试风暴（画面
+        # 本已黑/定格），失败原因浮 last_error。非显式黑场（不置
+        # blackout 标记）：修好默认文件后规则1的补屏仍可生效。
+        self.converge_stopped()
+        self.on_event("默认 VJ 回落失败：%s" % self.ctl.last_error)
+        return "converged"
 
     def _resume_if_worth(self, why="走带恢复"):
         """恢复前先问 OBS 实况：已播完/已停/出错的视频不复活——PLAY 会把
@@ -950,6 +1016,7 @@ class TransportSync:
         with self._lock:
             if time.time() - self._last_note < NOTE_SUPPRESS:
                 return
+        gen = getattr(self.ctl, "_media_gen", None)   # 先于 media_state 快照
         st = self.ctl.media_state()
         if st == "OBS_MEDIA_STATE_PAUSED":
             # 翻牌前复核仍处 paused：resume 的网络往返期间熄屏（blackout）
@@ -960,11 +1027,38 @@ class TransportSync:
         elif st == "OBS_MEDIA_STATE_PLAYING":
             self._set_state_if("paused", "playing")   # 实况在播，对齐本地标记
         elif st is not None:
-            # 播完/停止的收敛也清回落旗标：paused+flag 竞态态（迟到 pause
-            # 覆写 fallback_start 产生）走此分支时旗标悬置会拦死 ENDED
-            # 看守（审计 A-P2-3）。非显式黑场：不置 blackout 标记。
-            self.converge_stopped()
-            self.on_event("视频已播完或停止，不随走带恢复")
+            if st not in MEDIA_DONE:
+                self.converge_stopped()
+                self.on_event("视频已播完或停止，不随走带恢复")
+                return
+            # 源已播完/被停/起不来：按播完路收尾。paused+DONE 是暂停/片尾
+            # 竞态可达态（先暂停后源自己结束），漏了它默认永远不上屏。
+            if not self._set_state_if("paused", "playing"):
+                return          # 已被黑场/其它写者收敛：不复活
+            with self._lock:
+                was_fb = self._fallback_active
+            if was_fb:
+                # 在屏的默认源自己结束了（looping 丢失/源被停）：
+                # 重起默认循环（R1/R3），不是收敛黑屏
+                target = default_target(self.ctl.cfg)
+                busy = [False]
+                if target and self.ctl.show_default(guard_gen=gen, busy=busy):
+                    # 不在此合成曲终标记：真实条目结束才 mark（on_finished/
+                    # 切换），否则 show 期间用户手动 Stop 会被盖成曲终窗口
+                    self.fallback_start(target)
+                    return
+                if busy[0] or getattr(self.ctl, "_media_gen", None) != gen \
+                        or getattr(self.ctl, "commit_live",
+                                   lambda: False)():
+                    return      # 更新的触发/熄屏/提交在途已接管：不改状态面
+                self.converge_stopped()
+                self.on_event("默认 VJ 重起失败：%s"
+                              % (self.ctl.last_error or "未知原因"))
+                return
+            # 非回落：交回落看守按实况收尾（无默认才收敛 stopped；
+            # 提交在途/新触发已接管则保持现场——不得无条件覆盖，P1）
+            self._default_fallback(force=True)
+            return
 
     def _set_state_if(self, expect, new):
         """条件翻牌：仅当仍处 expect 态才置 new（与 blackout 的迟到写竞态
@@ -1000,6 +1094,7 @@ def note_handler(ctl, sync, report=print):
         "held": False,      # C2 是否按住（事务是否开启）
         "gen": 0,           # 事务代际：取消/新事务递增，作废在途提交
         "target": None,     # 事务内已选目标（名义文件名）
+        "started": 0.0,     # 本事务开启时刻（走带停止沿的取消只清它之前的）
     }
 
     def snapshot():
@@ -1012,6 +1107,7 @@ def note_handler(ctl, sync, report=print):
                 st["held"] = True
                 st["gen"] += 1      # 新事务：作废旧事务的在途动作
                 st["target"] = None
+                st["started"] = time.time()
             with lock:
                 gen = st["gen"]
             if ctl is not None:
@@ -1019,6 +1115,10 @@ def note_handler(ctl, sync, report=print):
             q.put(("open", None, (True, gen)))
             return
         if note in NOTE_MAP:
+            if NOTE_MAP[note] is None and ctl is not None:
+                # 102 熄屏=黑场安全阀：回调线程同步作废在途媒体提交
+                # （worker 可能正卡在 C2 提交等首帧里，最多 8s）
+                ctl.bump_media_gen()
             # 磁吸窗（note_seen）由 worker 触发分支记——C2 组合预载不换
             # 画面不得记（复审 R2 语义），判定后才知情
             snap = snapshot()
@@ -1042,9 +1142,14 @@ def note_handler(ctl, sync, report=print):
                 gen = st["gen"]
             q.put(("commit", target, (False, gen)))
 
-    def cancel_transaction(why="取消"):
-        """停止/回零/全停/换工程/熄屏：中止事务，不提交、不卡键。"""
+    def cancel_transaction(why="取消", before=None):
+        """停止/回零/全停/换工程/熄屏：中止事务，不提交、不卡键。
+        before=走带停止沿的时戳：该沿之后才开启的新事务不归这次取消管
+        （QF 断流要 250ms 才被识别，期间用户合法按下的下一段预载不能被
+        误杀）。"""
         with lock:
+            if before is not None and st["started"] > before:
+                return
             had = st["held"] or st["target"] is not None
             st["held"] = False
             st["target"] = None
@@ -1357,11 +1462,13 @@ def main():
         on_qf=sync.on_clock,
         on_position=lambda sec: print("MTC %d:%06.3f" % (
             int(sec) // 60, sec % 60), flush=True))
-    port = MidiIn(PORT_HINT, note_handler(ctl, sync), on_mtc=dec.feed,
+    h = note_handler(ctl, sync)
+    port = MidiIn(PORT_HINT, h, on_mtc=dec.feed,
                   on_f8=dec.note_f8, on_sysex=dec.full_frame)
     ctl.enabled = True
     ctl.start()
-    threading.Thread(target=_watchdog, args=(sync,), daemon=True).start()
+    threading.Thread(target=_watchdog, args=(
+        sync, getattr(h, "cancel_transaction", None)), daemon=True).start()
     print("监听 %s：%s（Ctrl+C 退出）" % (port.name, NOTE_MAP), flush=True)
     try:
         while True:
@@ -1370,9 +1477,22 @@ def main():
         port.close()
 
 
-def _watchdog(sync):
+def _watchdog(sync, cancel=None):
+    """CLI 看门狗：单轮异常不得杀死线程；走带在播→停止沿取消 C2 事务
+    （与 GUI _watch 同口径，防 note-off 永不到达导致事务悬置）。"""
+    was_live = False
     while True:
-        sync.poll()
+        try:
+            sync.poll()
+            live = bool(sync._enabled and
+                        time.time() - sync._last_pulse < CLOCK_TIMEOUT)
+            if was_live and not live and cancel is not None:
+                # 只取消停止沿之前已开启的事务：断流识别有 250ms 延迟，
+                # 期间用户新按的 C2 预载不得被误杀
+                cancel("走带停止取消", before=sync._last_pulse)
+            was_live = live
+        except Exception:
+            pass
         time.sleep(POLL_SEC)
 
 

@@ -49,6 +49,10 @@ def _app():
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)
     app._adopt_entry = lambda i, k, e: \
         setlist_gui.App._adopt_entry(app, i, k, e)
+    app.sync = None                 # VJ 媒体链路不在本测范围
+    app._goto_ack = None            # 同位 GOTO 跳过：无在途定位
+    app._vj_point_changed = lambda: \
+        setlist_gui.App._vj_point_changed(app)
     _inst.bind(app)
     fed = []
     app.score_server = types.SimpleNamespace(preload=lambda s: fed.append(s))

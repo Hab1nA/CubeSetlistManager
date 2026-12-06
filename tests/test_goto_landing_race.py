@@ -67,7 +67,10 @@ def _app(tmp_path):
     app._transport_state = lambda: "stopped"
     app._cur_point_entry = lambda: setlist_gui.App._cur_point_entry(app)
     app._vj_leave_entry = lambda *a: None   # VJ 媒体不在本测范围（真实现碰 ctl/sync）
+    app._vj_point_changed = lambda: \
+        setlist_gui.App._vj_point_changed(app)
     app.sync = None
+    app._goto_ack = None                    # 同位 GOTO 跳过：无在途定位
     return app
 
 
@@ -338,7 +341,7 @@ def test_goto_worker_resume_respects_delay_seq(tmp_path):
     （审查 P2：补开口把窗口放大到秒级）。"""
     app = _app(tmp_path)
     got = []
-    app._transport_thread = lambda a: got.append(a)
+    app._transport_thread = lambda a, user=True: got.append(a)
     app._delay_seq = 3
     entry = app._resolve_entry("pt:L#2")
     setlist_gui.App._goto_worker(app, 1, entry, True, False, False, None, 2)

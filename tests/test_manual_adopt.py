@@ -91,6 +91,9 @@ def _app(name="X", durs=None, pl=("a", "b")):
         setlist_gui.App._resolve_entry(app, key)
     app._adopt_entry = lambda i, k, e: \
         setlist_gui.App._adopt_entry(app, i, k, e)
+    app.sync = None                 # VJ 媒体链路不在本测范围
+    app._vj_point_changed = lambda: \
+        setlist_gui.App._vj_point_changed(app)
     return app
 
 
@@ -130,11 +133,11 @@ def test_adopt_match(monkeypatch):
                  and app.insts["juno"].slots == {"s": 1})
     _drain(app)
     assert app.durations["b"] == 120.0
-    assert app.watch.durs == [120.0]         # 时长就位（不复位：位置自证）
-    assert app.watch.lefts == [0.0]
-    assert app.watch.ops == ["reset", "dur"]  # P0-1：装载提交时刻先纪元复位
-    #   ——装载 IO 窗口里旧工程的时码尾流重灌的位置，必须在此时兜住，
-    #   否则旧位置穿越新歌坐标系（旧位置≥新时长 95% 会确定性跳歌）
+    assert app.watch.durs == [0.0, 120.0]    # 跨工程先清零，装载提交后时长就位
+    assert app.watch.lefts == [0.0, 0.0]
+    assert app.watch.ops == ["reset", "dur", "reset", "dur"]
+    #   ——进入采纳即清零（装载 IO 窗口旧位置不得穿越新歌坐标系），
+    #   装载提交时刻再纪元复位一次、时长就位
     assert loaded == ["/p2", "/p2"]          # JUNO + AX 槽都按新工程装载
     assert app.insts["ax"].slots == {"s": 1}
     assert any("已跟随" in m for m in app.logs)
@@ -149,8 +152,8 @@ def test_adopt_match_keeps_manual_duration(monkeypatch):
     app = _app(durs={"a": 42.0})
     setlist_gui.App._adopt(app, "X")
     assert _wait(app, lambda: app.cur_song_path == "/p1")
-    assert app.durations["a"] == 42.0 and app.watch.durs == [42.0]
-    assert app.watch.lefts == [5.0]          # 手动时长也吃文件里的左定位条
+    assert app.durations["a"] == 42.0 and app.watch.durs == [0.0, 42.0]
+    assert app.watch.lefts == [0.0, 5.0]     # 手动时长也吃文件里的左定位条
 
 
 def test_adopt_miss_clears(monkeypatch):
@@ -220,6 +223,9 @@ def _pt_app(pl, pts, cur=0, pos=None):
         setlist_gui.App._repoint(app, j, e, why)
     app._reload_entry_slots = lambda e: \
         setlist_gui.App._reload_entry_slots(app, e)
+    app.sync = None                 # VJ 媒体链路不在本测范围
+    app._vj_point_changed = lambda: \
+        setlist_gui.App._vj_point_changed(app)
     _inst.bind(app)
     return app
 
@@ -241,6 +247,23 @@ def test_repick_keeps_when_current_contains_position():
     # 45 在段1 [0,60] 内：指针不动（duration 从 0 起步→静默补段坐标）
     assert app.cur == 0 and app.watch.durs == [60.0]
     assert app.logs == []
+
+
+def test_repick_blocked_while_advance_pending():
+    """曲终推进已判定、主线程尚未消费时禁止对位改指针：否则排队的
+    _advance 按条目守卫丢弃，段界推进静默丢失（P1）。"""
+    app = _pt_app(pl=("pt:A#1", "pt:A#2"),
+                  pts={"A": _pts([{"id": 1, "name": "P1", "start": 0.0,
+                                   "end": 60.0},
+                                  {"id": 2, "name": "P2", "start": 30.0,
+                                   "end": 90.0}])},
+                  cur=0, pos=70.0)
+    app._advance_pending = (0, 0)
+    app._advance_pending_at = time.time()
+    assert app._repick_by_position("工程A", 70.0) is False
+    assert app.cur == 0
+    setlist_gui._user_takeover(app)     # 用户接管：排队推进作废
+    assert app._advance_pending is None
 
 
 def test_repick_moves_to_containing_point():
@@ -686,9 +709,10 @@ def test_need_adopt_covers_lost_load_state():
 def test_adopt_pending_cleared_on_load_exception(monkeypatch):
     """装载半程抛异常也必须清在途标记（复审 P2）：残留会让 lost-load
     恢复永久不再重试。"""
-    monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots",
-                        lambda *a, **kw: (_ for _ in ()).throw(
-                            RuntimeError("boom")))
+    def boom(*a, **kw):
+        time.sleep(0.05)        # 让「装载在途」窗口可观测（原即抛有竞态）
+        raise RuntimeError("boom")
+    monkeypatch.setattr(setlist_gui.kbd_auto, "load_slots", boom)
     app = _app()
     e = app._resolve_entry("b")
     setlist_gui.App._adopt_entry(app, 1, "b", e)

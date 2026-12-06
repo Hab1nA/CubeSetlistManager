@@ -276,7 +276,7 @@ class _FCtl:
         if self.on_set_media:
             self.on_set_media()
         return True
-    def show_default(self, guard_gen=None):
+    def show_default(self, guard_gen=None, pause=False, busy=None):
         if guard_gen is not None and guard_gen != self._media_gen:
             return False                            # 代际守卫：黑场优先
         self.sets.append((mb.default_target(self.cfg), True))
@@ -398,23 +398,41 @@ def test_default_fallback_postcheck():
         and s2.video_state == "stopped"             # blackout 不被盖回 playing
 
 
-def test_resume_stopped_clears_flag():
-    """paused+回落旗标竞态态经 _resume_if_worth 收敛 stopped 时旗标一并清
-    （否则 ENDED 看守被拦死，审计 A-P2-3）。"""
+def test_resume_paused_fallback_ended_restarts_default():
+    """paused+回落旗标+源已 ENDED（默认源循环丢失/被停的竞态可达态）：恢复
+    时重起默认循环，不是收敛黑屏（规则1/3）；旗标保持回落态。审计 A-P2-3：
+    否则回落旗标把 ENDED 看守拦死，默认永远不上屏。"""
     ctl = _FCtl({"videoDefault": "3"}, "OBS_MEDIA_STATE_ENDED")
     s = mb.TransportSync(ctl)
     s.set_state("paused")                          # 竞态产生的 paused
     s._fallback_active = True                       # + 覆写残留的旗标
     s.on_clock()
     s.poll()
-    assert s.video_state == "stopped" and s._fallback_active is False
-    assert s.current_video is None                  # blackout 全收敛
+    assert s.video_state == "playing" and s._fallback_active is True
+    assert s.current_video == "3.mp4"              # show_default 重起默认
+    assert ctl.sets == [("3.mp4", True)]
+
+
+def test_fallback_ended_while_playing_restarts():
+    """默认在屏时自己 ENDED（循环丢失/被 OBS 停掉）：轮询自检原地重起
+    循环，不等走带断流/恢复（规则1/3）。"""
+    events = []
+    ctl = _FCtl({"videoDefault": "3"}, "OBS_MEDIA_STATE_ENDED")
+    s = mb.TransportSync(ctl, on_event=events.append)
+    s.fallback_start("3.mp4")
+    s.on_clock()
+    s.poll()
+    assert s.video_state == "playing" and s._fallback_active is True
+    assert ctl.sets == [("3.mp4", True)]
+    assert any("重起循环" in e for e in events)
+    s.poll()                        # 节流窗内不重复探测/重起
+    assert ctl.sets == [("3.mp4", True)]
 
 
 def test_default_fallback_missing_file():
     """默认文件缺失：失败即收敛 stopped（免百毫秒级重试风暴），只试一次。"""
     class _C(_FCtl):
-        def show_default(self, guard_gen=None):
+        def show_default(self, guard_gen=None, pause=False, busy=None):
             self.sets.append((mb.default_target(self.cfg), True))
             self.last_error = "视频文件不存在：3.mp4"
             return False
@@ -610,11 +628,71 @@ def test_manual_pause_freezes_background():
 
     ctl2 = _FCtl({"videoDefault": "5"}, "OBS_MEDIA_STATE_PLAYING")
     s2 = mb.TransportSync(ctl2)
+    s2.on_clock()                       # 走带在播时回落（一遍停视频播完）
     s2.fallback_start("5.mp4")
-    s2.on_clock()
     time.sleep(mb.CLOCK_TIMEOUT + 0.05)
     s2.poll()                           # 默认背景同样被手动暂停冻结
     assert ctl2.pauses == [1] and s2.video_state == "paused"
+
+
+def test_show_default_yields_to_commit(tmp_path):
+    """C2 提交在途（且仍有效）时默认上屏必须让路：不得把刚开的新侧关回；
+    标记归 commit 收尾清，show 不得代为清除。已被取消的提交不挡（它注定
+    收尾失败，挡着只会让回零补默认/熄屏空等）。"""
+    ctl, ws = _ab_ctl(tmp_path, {"videoDefault": "3"})
+    ctl._committing = True
+    ctl._commit_gen = ctl._media_gen
+    n0 = len(ws.calls)
+    assert ctl.show_default() is False
+    assert ctl.is_committing() is True          # 标记归 commit 清，show 不动
+    assert not any(c[0] in ("SetInputSettings", "SetSceneItemEnabled",
+                            "TriggerMediaInputAction")
+                   for c in ws.calls[n0:])
+    ctl.bump_media_gen()                        # 取消（回零/熄屏）已作废提交
+    assert ctl.commit_live() is False
+    assert ctl.show_default() is True           # 取消后的提交不再挡默认
+
+
+def test_committing_flag_cleared_on_disconnect(tmp_path):
+    """断链/未连接时 _committing 必须复位：收尾回调不执行也不能让默认
+    回落永久让路（P1）。"""
+    c = ObsController({})
+    c._committing = True
+    assert c._act("x", lambda ws: None) is False
+    assert c.is_committing() is False
+
+    class _WS:
+        def close(self):
+            pass
+    c2 = ObsController({"videoDefault": "3"})
+    c2._ws, c2._committing = _WS(), True
+    assert c2._act("y", lambda ws: (_ for _ in ()).throw(OSError("drop"))) \
+        is False
+    assert c2.is_committing() is False and c2._ws is None
+
+
+def test_preload_bumps_preload_gen(tmp_path):
+    """预载落账递增预载代际：取消清空线程的「代际未变」复核据此识别
+    「清空之前已落新预载」，不会擦掉更新的目标（P2）。不动媒体代际：
+    隐藏侧预载不得作废可见的默认上屏。"""
+    ctl, ws = _ab_ctl(tmp_path, {"videoDefault": "3"})
+    g, m = ctl._preload_gen, ctl._media_gen
+    assert ctl.preload("3.mp4") is True
+    assert ctl._preload_gen == g + 1 and ctl._media_gen == m
+
+
+def test_error_trigger_keeps_old_side(tmp_path):
+    """触发的视频 OBS 明确 ERROR：不得关掉在播旧侧（循环/旧视频保命），
+    新侧关回、活动侧记账还原；set_media 返回失败，sync 不记在播。"""
+    ctl, ws = _ab_ctl(tmp_path)
+    assert ctl.set_media("3.mp4", True) is True     # B 在播循环
+    assert ctl._active == "B"
+    ws.media["舞台视频"] = "OBS_MEDIA_STATE_ERROR"  # 下一次落 A 侧
+    assert ctl.set_media("4.mp4", False) is False
+    assert ctl._active == "B"                       # 活动侧还原
+    assert ws.items["舞台视频 B"][1] is True         # 旧画面仍在屏
+    assert ws.items["舞台视频"][1] is False          # 新侧关回
+    assert "未能起播" in ctl.last_error
 
 
 def test_show_default_uses_prefetched_source(tmp_path):
@@ -630,15 +708,19 @@ def test_show_default_uses_prefetched_source(tmp_path):
     assert ctl.show_default() is True
     assert ctl._active == "D"
     later = [c for c in ws.calls[n0:] if c[0] == "SetInputSettings"]
-    assert later == []                      # 纯换切：零装载
+    assert [(c[1]["inputName"], c[1]["inputSettings"]["looping"],
+             c[1]["inputSettings"]["local_file"]) for c in later] \
+        == [(dname, True, str(tmp_path / "v" / "3.mp4"))]  # 同值重下发不重载
     en = [c for c in ws.calls[n0:] if c[0] == "SetSceneItemEnabled"]
     assert en[0][1]["sceneItemEnabled"] is True     # 开默认源
     assert en[1][1]["sceneItemEnabled"] is False    # 关旧侧
     n1 = len(ws.calls)
     assert ctl.show_default() is True       # 已在屏：只从头 RESTART
-    assert [c for c in ws.calls[n1:] if c[0] == "SetInputSettings"] == []
+    assert [c for c in ws.calls[n1:] if c[0] == "SetInputSettings"
+            and c[1]["inputName"] != dname] == []   # 无 A/B 装载
     assert any(c[0] == "TriggerMediaInputAction"
                and c[1]["inputName"] == dname for c in ws.calls[n1:])
+    assert not any(c[0] == "SetSceneItemEnabled" for c in ws.calls[n1:])
 
 
 def test_ensure_default_visible_fills_black_screen(tmp_path):
@@ -1074,6 +1156,17 @@ def test_c2_transaction():
     on.note_off(48)
     assert wait(lambda: any("C2 提交未就绪" in ln for ln in lines))
     assert sync.video_state != "playing"
+
+    # 11) 走带停止沿晚识别：边沿之后才开的合法事务不被取消
+    ctl, _sync, on, _lines = fresh()
+    on(48, 100)
+    on(74, 100)
+    assert wait(lambda: ctl.pre == ["3.mp4"])
+    on.cancel_transaction("走带停止取消", before=time.time() - 10)
+    on.note_off(48)
+    assert wait(lambda: ctl.commits == [("3.mp4", False)])
+
+
 def test_commit_preload_ready_and_cancel(tmp_path):
     """obs_ctrl 提交路径：
     1) 就绪（PLAYING+游标前进）才交换，成功后隐藏侧目标清零；
@@ -4265,9 +4358,9 @@ def test_fallback_gen_guard_blackout_wins():
     # 「双查已过、OBS 入锁前」的真实窗口
     ctl.on_state_query = None
     orig = ctl.show_default
-    def race(guard_gen=None):
+    def race(guard_gen=None, **kw):
         ctl.bump_media_gen()          # 双查后到达的熄屏
-        return orig(guard_gen=guard_gen)
+        return orig(guard_gen=guard_gen, **kw)
     ctl.show_default = race
     s.poll()
     assert ctl.sets == []             # 守卫生效：回落未发

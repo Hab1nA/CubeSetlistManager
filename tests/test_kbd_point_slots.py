@@ -133,6 +133,7 @@ def test_goto_worker_reloads_point_slots(tmp_path):
         cur_song_path=str(cpr), cur_point_id=1,
         insts=_inst.make_insts(),
         _load_lock=threading.Lock(), calls=queue.Queue(), watch=None,
+        mtc=None, _goto_ack=None,
         ctrl=types.SimpleNamespace(busy=False, transport=lambda a: None),
         q=_Q())
     app._resolve_entry = lambda k: setlist_gui.App._resolve_entry(app, k)

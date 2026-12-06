@@ -239,7 +239,7 @@ def _advance_app(lib_of, pl, cur, end_beh=None):
             app.switches.append((i, play_after)) or True,
         _transport=lambda a: app.transports.append(a),
         _transport_state=lambda: getattr(app, "ts", "stopped"),
-        _auto_play=lambda: app.plays.append(1),
+        _auto_play=lambda seq=None, key=None: app.plays.append(1),
         _schedule_delay_play=lambda i, d: app.delayed.append((i, d)),
         _delay_play_rearm=lambda seq, key, tries, ptries:
             app.rearms.append((seq, key, tries, ptries)),
@@ -306,6 +306,15 @@ def test_advance_delay_and_stop_paths():
     end_app._switch = lambda i, via, play_after=False: False
     sg.App._advance(end_app)
     assert end_app.switches == [] and end_app.delayed == []
+    assert any("末尾" in m and "播完停止" in m for m in end_app.logs)
+
+
+def test_advance_tail_promote_beh_stops():
+    """拖拽重排把带推进行为的行换到队尾（setend 已驳回的设置经 move 可达）：
+    运行时按播完停止收口，不向越界下标发切换。"""
+    app = _advance_app({"A": "A"}, ["A"], cur=0, end_beh=["playnext"])
+    sg.App._advance(app)
+    assert app.switches == [] and any("末尾" in m for m in app.logs)
 
 
 def test_advance_explicit_next_playnext():

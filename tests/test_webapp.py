@@ -418,7 +418,7 @@ def test_set_video_mode_method(monkeypatch):
     app = types.SimpleNamespace(
         ctl=_oc.ObsController({"videoLoops": {"2": True}}),
         q=_Q(), sync=None)
-    app._apply_default_change = lambda cur: \
+    app._apply_default_change = lambda cur, mark=None: \
         sg.App._apply_default_change(app, cur)
     assert sg.App._set_video_mode(app, 76, "loop") is None   # 槽位5 开循环
     assert app.ctl.cfg["videoLoops"] == {"2": True, "5": True}
@@ -438,7 +438,7 @@ def test_set_video_mode_method(monkeypatch):
     assert app.ctl.cfg["videoLoops"] == {"7": True}
     assert isinstance(sg.App._set_video_mode(app, 74, "bad"), str)  # 坏 mode
     app2 = types.SimpleNamespace(ctl=None, q=_Q(), sync=None)
-    app2._apply_default_change = lambda cur: \
+    app2._apply_default_change = lambda cur, mark=None: \
         sg.App._apply_default_change(app2, cur)
     assert isinstance(sg.App._set_video_mode(app2, 74, "loop"), str)
 
@@ -453,11 +453,12 @@ def test_set_video_mode_terminates_fallback(monkeypatch):
     monkeypatch.setattr(sg, "_load_config", lambda: {"obs": {}})
     monkeypatch.setattr(sg, "_save_config", lambda cfg: None)
     ctl = _oc.ObsController({})
-    ctl.set_looping = lambda on: True               # 热应用打桩
+    ctl.set_looping = lambda on, guard=None, expect_active=None: True    # 打桩
     sync = mb.TransportSync(ctl)
     sync.fallback_start("3.mp4")                    # 槽位3 回落中
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
-    app._apply_default_change = lambda cur: \
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
+    app._apply_default_change = lambda cur, mark=None: \
         sg.App._apply_default_change(app, cur)
     assert sg.App._set_video_mode(app, 74, "off") is None   # 74=槽位3
     assert sync._fallback_active is False \
@@ -475,7 +476,7 @@ def test_set_video_mode_terminates_fallback(monkeypatch):
     sync2.current_video = "3.mp4"
     sync2._fallback_active = True
     app2 = types.SimpleNamespace(ctl=ctl, sync=sync2, q=_Q())
-    app2._apply_default_change = lambda cur: \
+    app2._apply_default_change = lambda cur, mark=None: \
         sg.App._apply_default_change(app2, cur)
     assert sg.App._set_video_mode(app2, 74, "loop") is None
     assert sync2.video_state == "paused" \
@@ -501,7 +502,7 @@ def test_set_video_mode_hot_swaps_default(monkeypatch):
         def set_media(self, f, loop):
             self.sets.append((f, loop))
             return True
-        def show_default(self, guard_gen=None):
+        def show_default(self, guard_gen=None, pause=False, busy=None):
             self.sets.append((mb.default_target(self.cfg), True))
             return True
 
@@ -509,7 +510,8 @@ def test_set_video_mode_hot_swaps_default(monkeypatch):
     sync = mb.TransportSync(ctl)
     sync.fallback_start("3.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
-    app._apply_default_change = lambda cur: \
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
+    app._apply_default_change = lambda cur, mark=None: \
         sg.App._apply_default_change(app, cur)
     assert sg.App._set_video_mode(app, 78, "default") is None   # 槽位7=默认
     for _ in range(100):
@@ -536,14 +538,17 @@ def test_daw_rewind_detection():
         def on_full_position(self, p):
             self.set.append(p)
             self.pos = p
+        def reset(self):
+            pass
 
     calls = []
     app = types.SimpleNamespace(
         watch=_W(), q=_Q(), _vj_op_at=0.0,
         sync=types.SimpleNamespace(mark_entry_end=lambda: None),
+        _vj_cancel_transaction=lambda *a: None,
         _vj_reset_stage=lambda: calls.append(1))
     sg.App._on_full_position(app, 0.0)       # 42→0：DAW 回零
-    assert calls == [1] and app.watch.set == [0.0]
+    assert calls == [1] and app.watch.set == [0.0, 0.0]  # 转发+reset 后回灌
     calls.clear()
     app._vj_op_at = time.time()              # 本软件动作守卫窗内
     app.watch.pos = 42.0
@@ -565,7 +570,7 @@ def test_vj_leave_entry_swaps_one_shot_to_default():
         def set_media(self, f, loop):
             self.sets.append((f, loop))
             return True
-        def show_default(self, guard_gen=None):
+        def show_default(self, guard_gen=None, pause=False, busy=None):
             self.sets.append((mb.default_target(self.cfg), True))
             return True
 
@@ -573,6 +578,7 @@ def test_vj_leave_entry_swaps_one_shot_to_default():
     sync = mb.TransportSync(ctl)
     sync.note_playing("2.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_leave_entry(app)
     for _ in range(100):
         if ctl.sets:
@@ -590,9 +596,39 @@ def test_vj_leave_entry_swaps_one_shot_to_default():
     sync2 = mb.TransportSync(ctl2)
     sync2.note_playing("2.mp4")
     app2 = types.SimpleNamespace(ctl=ctl2, sync=sync2, q=_Q())
+    app2._show_default_play = lambda t, **kw: sg.App._show_default_play(app2, t, **kw)
     sg.App._vj_leave_entry(app2)                    # 循环槽位：跨段保持
     time.sleep(0.05)
     assert ctl2.sets == []
+
+
+def test_vj_leave_entry_auto_end_pause_swaps_default():
+    """自动曲终把一遍停视频记成 paused（manual_paused=False）时仍须让位
+    默认（R2/R3）；只有用户手动暂停才保持画面不动（R5）。"""
+    ctl = _ResetCtl({"videoDefault": "3"})
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    sync.set_state("paused")            # 曲终自动停后的 paused 记账
+    assert sync.manual_paused() is False
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
+    sg.App._vj_leave_entry(app)
+    assert _wait(lambda: ctl.sets == [("3.mp4", True)])
+    assert sync._fallback_active is True
+
+    ctl2 = _ResetCtl({"videoDefault": "3"})
+    sync2 = mb.TransportSync(ctl2)
+    sync2.note_playing("2.mp4")
+    sync2.set_state("paused")
+    sync2._manual_paused = True         # 用户手动暂停：保持暂停但换内容（R2）
+    app2 = types.SimpleNamespace(ctl=ctl2, sync=sync2, q=_Q())
+    app2._show_default_play = lambda t, **kw: sg.App._show_default_play(app2, t, **kw)
+    sg.App._vj_leave_entry(app2)
+    assert _wait(lambda: ctl2.sets == [("3.mp4", True)])
+    assert _wait(lambda: sync2.video_state == "paused"
+                 and sync2.current_video == "3.mp4"
+                 and sync2.manual_paused() is True)
+    assert ctl2.pauses == 1            # 上屏后立即暂停，停在首帧
 
 
 def test_paused_slot_loop_revive():
@@ -653,11 +689,14 @@ class _ResetCtl:
         if not self.ok:
             self.last_error = "视频文件不存在：9.mp4"
         return self.ok
-    def show_default(self, guard_gen=None):
+    def show_default(self, guard_gen=None, pause=False, busy=None):
         self.sets.append((mb.default_target(self.cfg), True))
         if not self.ok:
             self.last_error = "视频文件不存在：%s" % mb.default_target(self.cfg)
-        return self.ok
+            return False
+        if pause:
+            self.pauses += 1        # show 的同锁内暂停（keep_paused）
+        return True
     def media_state(self):
         return "OBS_MEDIA_STATE_PLAYING"
     def stop_media(self):
@@ -699,11 +738,52 @@ def test_rewind_keeps_background():
     sync2.set_state("paused")
     sync2.current_video = "5.mp4"
     sync2._fallback_active = True
+    sync2._manual_paused = True       # 用户先按暂停：回零保持暂停
     app = types.SimpleNamespace(ctl=ctl2, sync=sync2, q=_Q())
     sg.App._vj_reset_stage(app)
     time.sleep(0.1)
     assert ctl2.sets == [] and ctl2.stops == 0
     assert sync2.video_state == "paused"
+
+
+def test_vj_default_pending_retries_after_commit():
+    """提交让路时的默认上屏意图在提交收尾后补做（旧一遍停不得跨条目/回零
+    续播）；让路期间不动作。"""
+    ctl = _ResetCtl({"videoDefault": "3"})
+    ctl._media_gen, ctl._commit_gen = 0, 0
+    ctl._committing = True
+    ctl.commit_live = lambda: bool(ctl._committing
+                                   and ctl._commit_gen == ctl._media_gen)
+    sync = mb.TransportSync(ctl)
+    sync.set_state("playing")               # 待重试场景=在播的旧一遍停
+    calls = []
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._vj_default_pending = ("3.mp4", False, 0.0, 0, 0, 0)
+    app._show_default_play = lambda t, **kw: calls.append(t)
+    sg.App._vj_retry_pending(app)
+    assert calls == []                      # 有效提交在途：继续让路
+    ctl._media_gen += 1                     # 提交被取消/收尾失败
+    app._vj_pending_settle = time.time() - 1.0   # 已过成功落账窗
+    sg.App._vj_retry_pending(app)
+    time.sleep(0.05)
+    assert calls == ["3.mp4"]               # 收尾后补上默认
+
+
+def test_vj_reset_stage_auto_end_pause_resets():
+    """自动曲终的 paused（manual_paused=False）不是用户暂停：回零仍须清掉
+    一遍停定格、让默认上屏（R6/R2）；只有手动暂停才整段保持。"""
+    ctl = _ResetCtl({"videoDefault": "3"})
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    sync.set_state("paused")            # 曲终自动停后的 paused 记账
+    assert sync.manual_paused() is False
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(
+        app, t, **kw)
+    sg.App._vj_reset_stage(app)
+    assert _wait(lambda: ctl.sets == [("3.mp4", True)])
+    assert _wait(lambda: sync.video_state == "playing"
+                 and sync._fallback_active is True)
 
 
 def test_vj_reset_stage_keeps_loop():
@@ -713,6 +793,7 @@ def test_vj_reset_stage_keeps_loop():
     sync = mb.TransportSync(ctl)
     sync.note_playing("3.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     time.sleep(0.1)
     assert ctl.sets == [] and ctl.stops == 0
@@ -725,6 +806,7 @@ def test_vj_reset_stage_keeps_default():
     sync = mb.TransportSync(ctl)
     sync.fallback_start("5.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     time.sleep(0.1)
     assert ctl.sets == [] and ctl.stops == 0
@@ -737,6 +819,7 @@ def test_vj_reset_stage_default():
     ctl = _ResetCtl({"videoDefault": "3"})
     sync = mb.TransportSync(ctl)
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     assert _wait(lambda: ctl.sets == [("3.mp4", True)])
     assert _wait(lambda: sync.video_state == "playing"
@@ -756,10 +839,31 @@ def test_vj_reset_stage_black():
     sync = mb.TransportSync(ctl)
     sync.note_playing("2.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     assert _wait(lambda: ctl.stops == 1 and ctl.sets == [])
     assert _wait(lambda: sync.video_state == "stopped"
                  and sync._fallback_active is False)
+
+
+def test_vj_reset_stage_superseded_no_blackout():
+    """默认上屏被更新意图（显式触发/熄屏递增代际）作废时不兜底熄屏：
+    否则回零排队期间刚到的新视频会被 stop_media 黑掉；状态面还原为在播
+    的旧视频（新触发的 note_playing 随其后落账）。"""
+    class _C(_ResetCtl):
+        def show_default(self, guard_gen=None, pause=False, busy=None):
+            self.sets.append((mb.default_target(self.cfg), True))
+            self._media_gen += 1            # 更晚的触发/熄屏
+            return False                    # 守卫作废，不是业务失败
+
+    ctl = _C({"videoDefault": "3"})
+    ctl._media_gen = 0
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    assert sg.App._show_default_play(types.SimpleNamespace(
+        ctl=ctl, sync=sync, q=_Q()), "3.mp4") is None
+    assert ctl.stops == 0
+    assert sync.video_state == "playing" and sync.current_video == "2.mp4"
 
 
 def test_vj_reset_stage_default_missing_file():
@@ -767,6 +871,7 @@ def test_vj_reset_stage_default_missing_file():
     ctl = _ResetCtl({"videoDefault": "9"}, ok=False)
     sync = mb.TransportSync(ctl)
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     assert _wait(lambda: ctl.sets == [("9.mp4", True)] and ctl.stops == 1)
     assert _wait(lambda: sync.video_state == "stopped")
@@ -780,6 +885,7 @@ def test_vj_reset_stage_obs_down_no_early_blackout_claim():
     sync = mb.TransportSync(ctl)
     sync.note_playing("2.mp4")
     app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(app, t, **kw)
     sg.App._vj_reset_stage(app)
     assert _wait(lambda: ctl.stops == 1)
     assert _wait(lambda: any("熄屏未生效" in m for m in app.q._l))
