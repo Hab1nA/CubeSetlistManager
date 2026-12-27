@@ -1777,6 +1777,7 @@ class _Handler(BaseHTTPRequestHandler):
                           (self._h_plugin_import, "/plugins/import"),
                           (self._h_plugin_delete, "/plugins/delete"),
                           (self._h_vjloop, "/vjloop"),
+                          (self._h_vjshow, "/vjshow"),
                           (self._h_shift, "/shift")):
                 if path == p:
                     fn(body, ip)
@@ -1856,6 +1857,17 @@ class _Handler(BaseHTTPRequestHandler):
                                       "mode(off/loop/default)"})
             return
         self._run_on_app(lambda: app._set_video_mode(note, mode))
+
+    def _h_vjshow(self, body, _ip):
+        """VJ 格「强显」按钮：note 72..101（102=熄屏无视频，拒绝）；
+        服务端按 NOTE_MAP 映射目标（不接受客户端路径），校验与入队走
+        Tk 线程（只投 note_handler worker，不在主线程做 OBS 网络）。"""
+        app = self.server.app
+        note = body.get("note")
+        if not isinstance(note, int) or not 72 <= note <= 101:
+            self._json(400, {"error": "参数应为 note(72..101)"})
+            return
+        self._run_on_app(lambda: app._vj_force_show(note))
 
     def _h_shift(self, body, _ip):
         """乐器页移调卡点击：inst=乐器插件 id（juno/ax/导入插件），

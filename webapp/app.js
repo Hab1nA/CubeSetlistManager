@@ -405,6 +405,7 @@ function setShow(on) {
     $("#main").classList.remove("leaving");
     nav("console");
     body.classList.add("show");
+    refreshShowVjData();      // 演出模式 VJ 手动栏：进模式即刷新映射
   } else if (reduceMotion()) {
     body.classList.remove("show");
   } else {
@@ -2855,6 +2856,75 @@ $("#kb-save").addEventListener("click", async () => {
 
 // ---- VJ 联动 ----
 let vjMapRows = null, vjMapRoot = null, vjLoaded = false;
+function refreshShowVjData() {
+  if (vjLoaded) refreshVjMap(vjMapRoot, true);
+  else refreshVj();
+}
+// 演出模式 VJ 手动栏：列库中有实际文件的视频（按槽位序），点击复用强显
+// 端点（不改档位）；无可用视频时整栏隐藏。map 未变不重建 DOM（保焦点）。
+function renderShowVj(rows) {
+  const card = $("#show-vj"), box = $("#show-vj-list");
+  if (!card || !box) return;
+  const avail = (rows || []).filter(r => !r.blackout && r.hit);
+  card.hidden = avail.length === 0;
+  const sig = avail.map(r => r.note + "|" + r.file + "|"
+      + (r.loop ? "l" : "") + (r.default ? "d" : "")).join(";");
+  if (box.dataset.sig === sig) return;
+  const keep = kbdKeep(box, "note");
+  box.dataset.sig = sig;
+  box.innerHTML = "";
+  avail.forEach(row => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn sm show-vj-btn"
+        + (row.default ? " default" : (row.loop ? " loop" : ""));
+    btn.dataset.note = row.note;
+    btn.dataset.num = String(row.note - 71);
+    const base = String(row.hit || row.file || "").split("/").pop()
+        .replace(/\.[^.]+$/, "");
+    const m = base.match(/^(\d+)\s*(.*)$/);
+    const no = m ? m[1] : String(row.note - 71);
+    const nm = m ? m[2] : base;
+    btn.title = "点击强显：" + (row.hit || row.file)
+        + (row.default ? "（默认档）" : row.loop ? "（循环档）" : "");
+    btn.setAttribute("aria-label", "强显：" + (row.hit || row.file)
+        + (row.default ? "（默认档）" : row.loop ? "（循环档）" : ""));
+    const sNo = document.createElement("span");
+    sNo.className = "no";
+    sNo.textContent = no;
+    btn.appendChild(sNo);
+    if (nm) {
+      const sNm = document.createElement("span");
+      sNm.className = "nm";
+      sNm.textContent = nm;
+      btn.appendChild(sNm);
+    }
+    const mode = row.default ? "默认" : (row.loop ? "循环" : "");
+    if (mode) {
+      const sM = document.createElement("span");
+      sM.className = "mode";
+      sM.textContent = mode;
+      btn.appendChild(sM);
+    }
+    btn.addEventListener("click", () => forceShowVideo(row));
+    box.appendChild(btn);
+  });
+  if (keep) keep();
+  renderShowVjLive();
+}
+function renderShowVjLive() {
+  const box = $("#show-vj-list");
+  if (!box || !stState) return;
+  const vj = stState.vj || {};
+  const cur = ((String(vj.video || "").split("/").pop()
+      .match(/^(\d+)/) || [])[1]) || "";
+  $$(".show-vj-btn", box).forEach(b => {
+    const on = !!cur && b.dataset.num === cur;
+    b.classList.toggle("live", on);
+    if (on) b.setAttribute("aria-current", "true");
+    else b.removeAttribute("aria-current");
+  });
+}
 async function refreshVjMap(root, force) {
   if (!force && root === vjMapRoot && vjMapRows) return;  // 目录没变不重扫
   try {
@@ -2863,9 +2933,16 @@ async function refreshVjMap(root, force) {
     const d = await r.json();
     vjMapRoot = d.videoRoot;
     vjMapRows = d.rows;
+    renderShowVj(d.rows);
     $("#vj-libnote").textContent = "支持「N 描述」命名 · 库内 "
         + (d.files || 0) + " 个";
     const box = $("#vjmap");
+    const ae = document.activeElement;
+    let keepGo = null;          // 焦点在格内强显按钮：重建后回同格按钮
+    if (ae && box.contains(ae) && ae.classList.contains("vj-go")) {
+      const c = ae.closest(".vj-cell");
+      keepGo = c ? c.dataset.note : null;
+    }
     const keep = kbdKeep(box, "note");
     box.innerHTML = "";
     if (!vjMapRoot) {
@@ -2875,7 +2952,8 @@ async function refreshVjMap(root, force) {
     }
     // 移调信号同款卡片语言：键帽音名 + 目标大字 + 状态副行，网格多列；
     // 非熄屏格点击=三态循环切换（播一遍停→循环→默认回落，乐观更新，
-    // 失败回滚）。预载的入口=C2 修饰键（MIDI 侧，见「预载信号」卡）；
+    // 失败回滚）；格内「强显」按钮=立即上屏该视频（不改档位）。
+    // 预载的入口=C2 修饰键（MIDI 侧，见「预载信号」卡）；
     // 格子只展示预载态（紫描边=隐藏源已装载该视频）
     d.rows.forEach(row => {
       const cell = document.createElement("div");
@@ -2915,19 +2993,54 @@ async function refreshVjMap(root, force) {
       marquee(f);
       const sub = document.createElement("span");
       sub.className = "s-sub";
+      // 底行与强显按钮同排（宽约 40px）：预载态直接给「就绪/装载中」，
+      // 完整待提交说明留在卡片 title（紫色描边仍是预载态标记）
       sub.textContent = row.blackout ? "熄灭投影画面"
-          : (row.hit ? "已就位" : "缺视频")
-            + (row.preloaded ? (row.ready ? " · 待提交 就绪"
-                : " · 待提交 装载中") : "");
-      cell.append(n, f, sub);
+          : row.preloaded ? (row.ready ? "就绪" : "装载中")
+            : (row.hit ? "已就位" : "缺视频");
+      const foot = document.createElement("div");
+      foot.className = "vj-foot";
+      foot.append(sub);
+      if (!row.blackout) {
+        const go = document.createElement("button");
+        go.type = "button";
+        go.className = "btn xs vj-go" + (row.hit ? "" : " miss");
+        go.textContent = "强显";
+        go.setAttribute("aria-label", "强显：" + row.file
+            + (row.hit ? "" : "（缺视频）"));
+        go.title = row.hit
+            ? "立即在 OBS 显示该视频（不改循环/默认档位）"
+            : "视频库中找不到 " + row.file + "，无法强显";
+        go.addEventListener("click", ev => {
+          ev.stopPropagation();     // 只强显，不触发整格三态切换
+          forceShowVideo(row);
+        });
+        foot.append(go);
+      }
+      cell.append(n, f, foot);
       box.appendChild(cell);
     });
-    // 5s 保真重建后焦点回同格（视频库扫描重建整列不丢焦）
+    // 5s 保真重建后焦点回同格/同格强显按钮（视频库扫描重建整列不丢焦）
+    if (keepGo !== null) {
+      const c2 = [...box.children].find(c => c.dataset.note === keepGo);
+      const go2 = c2 && c2.querySelector(".vj-go");
+      if (go2) { go2.focus(); return; }
+    }
     if (keep) keep();
   } catch { /* 瞬断 */ }
 }
 
 
+
+// VJ 格「强显」：立即让 OBS 显示该视频（后端=用户 VJ 触发，不改档位；
+// 停走带时保持播放，走带启动/暂停停止/黑场/新信号回归原规则）。缺视频提示。
+function forceShowVideo(row) {
+  if (!row.hit) {
+    toast("视频库中找不到 " + row.file, "err");
+    return;
+  }
+  post("/vjshow", {note: row.note});
+}
 
 // VJ 槽位三态：整格点击循环切换 播一遍停→循环→默认回落→播一遍停，
 // 乐观更新（同格在途忽略；post 失败自带 toast，此处只回滚视觉态）。
@@ -3027,6 +3140,7 @@ function renderVjState() {
           && num(chip.dataset.file || "") === cur);
     });
   }
+  renderShowVjLive();
 }
 
 // ---- 设置页（分组卡 + 脏标记；移动端遥控「启用」为即点即发，不入脏跟踪；
@@ -3880,10 +3994,14 @@ setInterval(async () => {
 }, 2000);
 setInterval(refreshLog, 1500);
 // VJ 映射即放即扫：/vjmap 是 HTTP 线程直出的轻量快照（每次请求实时扫
-// 目录），仅 VJ 页打开且表单装载后 5s 拉一次——放/删视频文件后网格自动
-// 跟上，不再依赖重新进页或保存
-setInterval(() => { if (pageOn("vj") && vjLoaded)
-  refreshVjMap(vjMapRoot, true); }, 5000);
+// 目录），VJ 页打开或演出模式期间 5s 拉一次——放/删视频文件后网格与
+// 演出模式 VJ 手动栏自动跟上，不再依赖重新进页或保存
+setInterval(() => {
+  if (pageOn("vj") && vjLoaded) { refreshVjMap(vjMapRoot, true); return; }
+  if (!document.body.classList.contains("show")) return;
+  if (vjLoaded) refreshVjMap(vjMapRoot, true);
+  else refreshVj();
+}, 5000);
 refreshPlaylist();
 refreshPoints();
 refreshLog();

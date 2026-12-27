@@ -4380,6 +4380,74 @@ def test_set_media_guard_gen_obs_level(tmp_path):
     assert ctl.set_media("4.mp4", True, guard_gen=g) is True
 
 
+def test_set_media_guard_aborts_mid_swap_and_rolls_back(tmp_path):
+    """强显/守卫回调在等起播期间失效：关新侧/还原记账/不递增代际/
+    旧画面保持，不冒充上屏。"""
+    ctl, ws = _ab_ctl(tmp_path)
+    alive = [True]
+    orig = ws.request
+
+    def req(kind, payload=None, **kw):
+        r = orig(kind, payload, **kw)
+        if kind == "GetMediaInputStatus" \
+                and payload.get("inputName") == "舞台视频 B":
+            alive[0] = False                 # 等首帧期间被后续操作取消
+        return r
+
+    ws.request = req
+    g = ctl._media_gen
+    assert ctl.set_media("3.mp4", False, guard=lambda: alive[0]) is False
+    assert ctl._media_gen == g                # 未递增：不伪装成新播放意图
+    assert ws.items["舞台视频"][1] is True
+    assert ws.items["舞台视频 B"][1] is False
+    assert ctl._active == "A" and ctl.last_error == ""
+    assert ctl._hidden_file is None
+
+
+def test_set_media_guard_rolls_back_after_old_close(tmp_path):
+    """关旧侧往返期内被取消：回滚到换切前（重开旧侧/关新侧/恢复记账）。"""
+    ctl, ws = _ab_ctl(tmp_path)
+    alive = [True]
+    orig = ws.request
+
+    def req(kind, payload=None, **kw):
+        r = orig(kind, payload, **kw)
+        if kind == "SetSceneItemEnabled" \
+                and payload.get("sceneItemId") == 7 \
+                and payload.get("sceneItemEnabled") is False:
+            alive[0] = False
+        return r
+
+    ws.request = req
+    g = ctl._media_gen
+    assert ctl.set_media("3.mp4", False, guard=lambda: alive[0]) is False
+    assert ctl._media_gen == g
+    assert ws.items["舞台视频"][1] is True
+    assert ws.items["舞台视频 B"][1] is False
+    assert ctl._active == "A" and ctl._last_video_side == "A"
+
+
+def test_show_default_guard_aborts_and_rolls_back(tmp_path):
+    """默认档强显在飞被取消：show_default 的 guard 在等首帧/换切阶段
+    中止并回滚，D 不留在屏上，活动侧/旧画面不变。"""
+    ctl, ws = _ab_ctl(tmp_path, {"videoDefault": "4"})
+    alive = [True]
+    orig = ws.request
+
+    def req(kind, payload=None, **kw):
+        r = orig(kind, payload, **kw)
+        if kind == "GetMediaInputStatus" \
+                and payload.get("inputName") == "舞台视频 默认":
+            alive[0] = False
+        return r
+
+    ws.request = req
+    assert ctl.show_default(guard=lambda: alive[0]) is False
+    assert ws.items["舞台视频"][1] is True
+    assert ws.items["舞台视频 默认"][1] is False
+    assert ctl._active == "A" and ctl.last_error == ""
+
+
 def test_preload_ready_probe(tmp_path):
     """预载首帧探测（紫框子态）：预取完成（游标>0）=就绪；ERROR/未预载/
     未连接=False；1s 节流缓存，换目标即失效。"""
@@ -4436,3 +4504,246 @@ def test_invalidate_forces_ble_rescan():
     midi_ble.invalidate()
     assert midi_ble._cache_at["in"] == 0.0
     assert midi_ble._cache_at["out"] == 0.0
+
+
+class _ForceCtl:
+    """强显测试用假 ctl：preload/commit/set_media/show_default 全记账。"""
+
+    def __init__(self, cfg=None):
+        self.cfg = cfg or {}
+        self.sets = []
+        self.pre = []
+        self.commits = []
+        self.last_error = ""
+        self._media_gen = 0
+        self.hidden = None
+        self.cleared = 0
+        self.gen_bumps = 0
+
+    def loop_for(self, f):
+        return ObsController.loop_for(self, f)
+
+    def default_for(self, f):
+        return ObsController.default_for(self, f)
+
+    def set_media(self, f, loop, guard_gen=None, guard=None):
+        if guard is not None and not guard():
+            return False
+        self.sets.append((f, loop))
+        return True
+
+    def preload(self, f, loop=False):
+        self.pre.append((f, loop))
+        self.hidden = f
+        return True
+
+    def hidden_file(self):
+        return self.hidden
+
+    def bump_media_gen(self):
+        self.gen_bumps += 1
+        self._media_gen += 1
+
+    def clear_pending_preload(self):
+        self.cleared += 1
+        self.hidden = None
+
+    def commit_preload(self):
+        self.commits.append(self.hidden)
+        return "cancel"
+
+    def show_default(self, guard_gen=None, pause=False, busy=None, guard=None):
+        if guard is not None and not guard():
+            return False
+        self.sets.append((mb.default_target(self.cfg) or "?", True))
+        return True
+
+
+def _force_wait(cond, sec=2.0):
+    deadline = time.time() + sec
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def test_force_show_direct_cancels_c2_transaction():
+    """网页强显=无 C2 直接触发：先作废在途 C2 事务（清预载+bump 代际，
+    迟到 C2 off 不得再提交旧目标），再由同一 worker 串行上屏；循环档
+    照 loop_for 带 looping；不非法音符返回 False。"""
+    ctl = _ForceCtl({"videoLoops": {"3": True}})
+    sync = mb.TransportSync(ctl)
+    lines = []
+    on = mb.note_handler(ctl, sync, report=lines.append)
+    assert on.force_show(102) is False               # 熄屏位无视频
+    assert on.force_show(71) is False                # 音域外
+    on(48, 100)                                      # C2 on + 槽位3 预载
+    on(74, 100)
+    assert _force_wait(lambda: ctl.hidden == "3.mp4")
+    assert on.force_show(73) is True                 # 强显槽位2
+    assert ctl.cleared >= 1 and ctl.hidden is None   # 事务取消/预载清空
+    assert _force_wait(lambda: ctl.sets == [("2.mp4", False)])
+    assert sync.video_state == "playing" \
+        and sync.current_video == "2.mp4"
+    assert sync._forced is True and sync._last_note > 0.0
+    on.note_off(48)                                  # 迟到 C2 off：不得提交
+    time.sleep(0.05)
+    assert ctl.commits == []
+    assert on.force_show(74) is True                 # 循环槽位
+    assert _force_wait(lambda: ctl.sets[-1] == ("3.mp4", True))
+    assert any("强显 73" in ln for ln in lines)
+
+
+def test_force_show_default_uses_default_path():
+    """默认档（且非循环）强显必须走默认上屏口而非 A/B set_media；
+    手改 loop+default 并存时按运行期纯循环语义走 set_media(loop=True)。"""
+    ctl = _ForceCtl({"videoDefault": "5"})
+    sync = mb.TransportSync(ctl)
+    calls = []
+    lines = []
+    def on_default(target, guard=None):
+        if guard is not None and not guard():
+            return False
+        calls.append(target)
+        sync.fallback_start(target, forced=True)
+        return True
+    on = mb.note_handler(ctl, sync, report=lines.append,
+                         on_force_default=on_default)
+    assert on.force_show(76) is True                 # 槽位5=默认
+    assert _force_wait(lambda: calls == ["5.mp4"])
+    assert ctl.sets == []                            # 不走 A/B 直接触发
+    assert sync._fallback_active is True and sync._forced is True
+    assert sync.current_video == "5.mp4"
+
+    ctl2 = _ForceCtl({"videoDefault": "5"})          # 无回调兜底走 show_default
+    sync2 = mb.TransportSync(ctl2)
+    on2 = mb.note_handler(ctl2, sync2, report=lines.append)
+    assert on2.force_show(76) is True
+    assert _force_wait(lambda: sync2._fallback_active is True)
+    assert ctl2.sets == [("5.mp4", True)] and sync2._forced is True
+
+    ctl3 = _ForceCtl({"videoLoops": {"5": True}, "videoDefault": "5"})
+    sync3 = mb.TransportSync(ctl3)
+    on3 = mb.note_handler(ctl3, sync3, report=lines.append)
+    assert on3.force_show(76) is True
+    assert _force_wait(lambda: ctl3.sets == [("5.mp4", True)])
+    assert sync3._fallback_active is False
+
+
+def test_force_show_queued_after_inflight_commit_cancel():
+    """强显点击时 C2 提交正卡在等首帧：cancel 先 bump 代际让提交按
+    cancel 收尾，force 事件在同一 worker FIFO 排在其后执行（不与提交
+    收尾抢隐藏侧/不被收尾回滚关掉）。"""
+    class _SlowCommit(_ForceCtl):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+        def commit_preload(self):
+            self.entered.set()
+            self.gate.wait(2.0)
+            self.hidden = None
+            self.commits.append("cancel")
+            return "cancel"
+
+    ctl = _SlowCommit()
+    sync = mb.TransportSync(ctl)
+    lines = []
+    on = mb.note_handler(ctl, sync, report=lines.append)
+    on(48, 100)
+    on(74, 100)
+    assert _force_wait(lambda: ctl.hidden == "3.mp4")
+    on.note_off(48)
+    assert ctl.entered.wait(2.0)                     # 提交已卡进等首帧
+    assert on.force_show(73) is True                 # 提交在途时强显槽位2
+    ctl.gate.set()                                   # 提交按 cancel 收尾
+    assert _force_wait(lambda: ctl.sets == [("2.mp4", False)])
+    assert ctl.commits == ["cancel"]
+    assert sync.current_video == "2.mp4" and sync._forced is True
+
+
+def test_force_show_inflight_aborted_by_later_cancel():
+    """强显在飞（set_media 等首帧）期间来的取消（换歌/回零/全停同源
+    cancel_transaction）必须作废它：不留下 set_media 成功、不写状态面/
+    forced，不把代际推进度写给全停核验窗。"""
+    class _Block(_ForceCtl):
+        def __init__(self):
+            super().__init__({"videoDefault": "8"})
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+        def set_media(self, f, loop, guard_gen=None, guard=None):
+            self.entered.set()
+            self.gate.wait(2.0)
+            if guard is not None and not guard():
+                return False
+            self.sets.append((f, loop))
+            return True
+
+    ctl = _Block()
+    sync = mb.TransportSync(ctl)
+    lines = []
+    on = mb.note_handler(ctl, sync, report=lines.append)
+    assert on.force_show(73) is True
+    assert ctl.entered.wait(2.0)             # set_media 已进入等首帧
+    on.cancel_transaction("换歌取消")        # 后续操作取消现场意图
+    ctl.gate.set()
+    assert _force_wait(lambda: any("作废" in ln for ln in lines))
+    time.sleep(0.05)
+    assert ctl.sets == []
+    assert sync.video_state == "stopped" and sync.current_video is None
+    assert sync._forced is False
+
+
+def test_forced_hold_survives_stopped_transport():
+    """强显保持只豁免 poll 无脉冲暂停：走带真启动（on_clock）/手动动作/
+    黑场/收敛/普通触发都清掉，之后断流按 R5 正常暂停。"""
+    ctl = _FCtl({}, "OBS_MEDIA_STATE_PLAYING")
+    s = mb.TransportSync(ctl)
+    s.on_clock()
+    time.sleep(mb.CLOCK_TIMEOUT + 0.03)
+    s.note_playing("2.mp4", forced=True)
+    s.poll()                                         # 走带停着：不暂停
+    assert ctl.pauses == [] and s.video_state == "playing"
+    s.on_clock()                                     # 走带真启动 → 清保持
+    assert s._forced is False
+    time.sleep(mb.CLOCK_TIMEOUT + 0.03)
+    s.poll()                                         # 再断流=正常暂停
+    assert ctl.pauses == [1] and s.video_state == "paused"
+
+    s2 = mb.TransportSync(_FCtl({}, "OBS_MEDIA_STATE_PLAYING"))
+    s2.note_playing("2.mp4", forced=True)
+    s2.mark_manual(clear_forced=False)               # play/resume/回零：交给
+    assert s2._forced is True and s2._end_stop_at == 0.0   # on_clock 清
+    s2.mark_manual()
+    assert s2._forced is False
+    s2.note_playing("2.mp4", forced=True)
+    s2.blackout()
+    assert s2._forced is False
+    s2.note_playing("2.mp4", forced=True)
+    s2.converge_stopped()
+    assert s2._forced is False
+    s2.note_playing("2.mp4", forced=True)
+    s2.note_playing("3.mp4")                         # 普通触发不带 forced
+    assert s2._forced is False
+
+    # 强显的一遍停视频自然播完 → 默认回落继承保持（停走带也不冻在首帧）
+    ctl3 = _FCtl({"videoDefault": "3"}, "OBS_MEDIA_STATE_ENDED")
+    s3 = mb.TransportSync(ctl3)
+    s3.on_clock()
+    time.sleep(mb.CLOCK_TIMEOUT + 0.03)
+    s3.note_playing("2.mp4", forced=True)
+    s3.poll()
+    assert ctl3.sets == [("3.mp4", True)]
+    assert s3.current_video == "3.mp4" and s3._fallback_active is True
+    assert s3._forced is True
+    ctl3.state = "OBS_MEDIA_STATE_PLAYING"
+    s3._fallback_probe_at = 0.0
+    s3.poll()                                        # 走带仍停：默认不暂停
+    assert ctl3.pauses == [] and s3.video_state == "playing"
+    # 在屏默认自己停在片尾 → 自愈重起也继承 forced（停走带不冻首帧）
+    ctl3.state = "OBS_MEDIA_STATE_ENDED"
+    s3._fallback_probe_at = 0.0
+    s3.poll()
+    assert len(ctl3.sets) == 2 and s3._forced is True
+    assert ctl3.pauses == [] and s3.video_state == "playing"

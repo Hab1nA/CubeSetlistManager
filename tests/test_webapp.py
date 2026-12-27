@@ -404,6 +404,205 @@ def test_vjloop_endpoint():
         srv.shutdown()
 
 
+def test_vjshow_endpoint():
+    """/vjshow：VJ 格强显——合法 note 经 calls 投递到 App._vj_force_show；
+    熄屏 102/音域外/旧 C2 键/非整数 400；App 拒绝文案透传 400。"""
+    app = _FakeWebApp()
+    got = []
+    app._vj_force_show = lambda note: got.append(note) or None
+    srv = web_remote.WebServer(("127.0.0.1", 0), app, None,
+                               lambda: 0, page="")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever,
+                     kwargs={"poll_interval": 0.2}, daemon=True).start()
+    threading.Thread(target=_drain, args=(app,), daemon=True).start()
+    try:
+        assert _post(port, "/vjshow", {"note": 74})["ok"] is True
+        assert got == [74]
+        assert _post(port, "/vjshow", {"note": 101})["ok"] is True
+        assert got[-1] == 101
+        for bad in (102, 71, 48, "74", None, True):
+            code, _b = _req("POST", port, "/vjshow", {"note": bad})
+            assert code == 400, (bad, code)
+        app._vj_force_show = lambda note: "OBS 未连接"
+        code, body = _req("POST", port, "/vjshow", {"note": 74})
+        assert code == 400 and "OBS 未连接" in body["error"]
+    finally:
+        srv.shutdown()
+
+
+def test_vj_force_show_method():
+    """App._vj_force_show：校验 note/连接/处理器，受理即投 force_show；
+    常驻 _vj_note 优先，旧夹具 port._on_note 兜底。"""
+    class _H:
+        def __init__(self):
+            self.notes = []
+        def force_show(self, n):
+            self.notes.append(n)
+            return True
+
+    class _C:
+        def __init__(self, conn=True):
+            self.conn = conn
+        def is_connected(self):
+            return self.conn
+
+    h = _H()
+    app = types.SimpleNamespace(ctl=_C(), sync=object(), _vj_note=h)
+    assert sg.App._vj_force_show(app, 74) is None
+    assert h.notes == [74]
+    assert "72..101" in sg.App._vj_force_show(app, 102)
+    assert "72..101" in sg.App._vj_force_show(app, 71)
+    app.ctl = _C(False)
+    assert "OBS 未连接" in sg.App._vj_force_show(app, 74)
+    app2 = types.SimpleNamespace(ctl=None, sync=None)
+    assert "未就绪" in sg.App._vj_force_show(app2, 74)
+    app3 = types.SimpleNamespace(ctl=_C(), sync=object(), port=None)
+    assert "未就绪" in sg.App._vj_force_show(app3, 74)
+    class _NoForce:
+        pass
+    app4 = types.SimpleNamespace(
+        ctl=_C(), sync=object(),
+        port=types.SimpleNamespace(_on_note=_NoForce()))
+    assert "未就绪" in sg.App._vj_force_show(app4, 74)
+    class _Reject:
+        def force_show(self, n):
+            return False
+    app5 = types.SimpleNamespace(
+        ctl=_C(), sync=object(),
+        port=types.SimpleNamespace(_on_note=_Reject()))
+    assert "未受理" in sg.App._vj_force_show(app5, 74)
+
+
+def test_transport_thread_keeps_forced_on_play_resume():
+    """play/resume/回零的 mark_manual 不提前清强显保持（命令发出到首帧
+    时码的断流窗里 poll 不得暂停强显视频）；pause/stop 立即清。"""
+    class _S:
+        def __init__(self, end=False):
+            self.end = end
+            self.calls = []
+        def entry_end_pending(self):
+            return self.end
+        def mark_manual(self, clear_forced=True):
+            self.calls.append(("manual", clear_forced))
+        def clear_forced(self):
+            self.calls.append(("clear_forced",))
+        def mark_entry_end(self):
+            self.calls.append(("entry_end",))
+    class _C:
+        def transport(self, a):
+            return True
+    class _W:
+        def reset(self):
+            pass
+    for action, want in (("play", False), ("resume", False),
+                         ("rewind", False), ("pause", True), ("stop", True)):
+        sync = _S()
+        app = types.SimpleNamespace(
+            sync=sync, ctrl=_C(), watch=_W(), q=_Q(),
+            _point_play=lambda: False, _point_rewind=lambda: False,
+            _vj_cancel_transaction=lambda *a: None,
+            _vj_reset_stage=lambda: None)
+        sg.App._transport_thread(app, action)
+        assert ("manual", want) in sync.calls, (action, sync.calls)
+
+    # 曲终窗口内按停止：保留曲终标记不动，但清掉强显保持
+    sync = _S(end=True)
+    app = types.SimpleNamespace(
+        sync=sync, ctrl=_C(), watch=_W(), q=_Q(),
+        _point_play=lambda: False, _point_rewind=lambda: False,
+        _vj_cancel_transaction=lambda *a: None,
+        _vj_reset_stage=lambda: None)
+    sg.App._transport_thread(app, "stop")
+    assert ("clear_forced",) in sync.calls
+    assert not any(c[0] == "manual" for c in sync.calls)
+
+
+def test_vj_leave_entry_keeps_forced_hold():
+    """强显保持跨默认让位继承：停走带时强显一遍停经换条目/切定位点让位
+    默认后，新默认不得被下一次 poll 暂停/冻首帧（R2/R7）。"""
+    ctl = _ResetCtl({"videoDefault": "3"})
+    sync = mb.TransportSync(ctl)
+    sync.on_clock()
+    time.sleep(mb.CLOCK_TIMEOUT + 0.03)
+    sync.note_playing("2.mp4", forced=True)
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(
+        app, t, **kw)
+    sg.App._vj_leave_entry(app)
+    assert _wait(lambda: ctl.sets == [("3.mp4", True)])
+    assert sync.current_video == "3.mp4" and sync._fallback_active is True
+    assert sync._forced is True
+    sync.poll()
+    assert ctl.pauses == 0 and sync.video_state == "playing"
+
+
+def test_apply_default_change_keeps_forced_hold():
+    """在播默认热切到新默认槽位：强显保持同样继承（停走带时不冻新默认）。"""
+    ctl = _ResetCtl({"videoDefault": "5"})
+    sync = mb.TransportSync(ctl)
+    sync.on_clock()
+    time.sleep(mb.CLOCK_TIMEOUT + 0.03)
+    sync.fallback_start("3.mp4", forced=True)
+    app = types.SimpleNamespace(ctl=ctl, sync=sync, q=_Q())
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(
+        app, t, **kw)
+    sg.App._apply_default_change(app, "3.mp4")
+    assert _wait(lambda: ctl.sets == [("5.mp4", True)])
+    assert sync.current_video == "5.mp4" and sync._fallback_active is True
+    assert sync._forced is True
+    sync.poll()
+    assert ctl.pauses == 0 and sync.video_state == "playing"
+
+
+def test_vj_cancel_transaction_uses_resident_handler():
+    """常驻 _vj_note 在 port=None（VJ 口未配/重开失败）时也承接取消：
+    停/回零/全停/强显在飞取消不因无口漏取消。"""
+    import midi_bridge as _mb
+
+    class _C:
+        def __init__(self):
+            self.cfg = {}
+            self.bump = 0
+            self.clear = 0
+            self.last_error = ""
+        def bump_media_gen(self):
+            self.bump += 1
+        def clear_pending_preload(self):
+            self.clear += 1
+
+    ctl = _C()
+    on = _mb.note_handler(ctl, types.SimpleNamespace(),
+                          report=lambda *a: None)
+    app = types.SimpleNamespace(port=None, _vj_note=on, q=_Q())
+    assert sg.App._vj_cancel_transaction(app, "取消") is None
+    assert ctl.bump >= 1 and ctl.clear >= 1
+
+
+def test_show_default_play_forced_flag():
+    """_show_default_play(forced=True)：成功落 TransportSync._forced
+    （停走带也保持播）；失败还原 prev 状态面（含 _forced）不撒谎。"""
+    ctl = _ResetCtl({"videoDefault": "3"})
+    sync = mb.TransportSync(ctl)
+    sync.note_playing("2.mp4")
+    app = types.SimpleNamespace(ctl=ctl, sync=sync)
+    app._show_default_play = lambda t, **kw: sg.App._show_default_play(
+        app, t, **kw)
+    assert sg.App._show_default_play(app, "3.mp4", forced=True) is True
+    assert sync._fallback_active is True and sync._forced is True
+
+    ctl2 = _ResetCtl({"videoDefault": "9"}, ok=False)
+    sync2 = mb.TransportSync(ctl2)
+    sync2.note_playing("2.mp4", forced=True)
+    app2 = types.SimpleNamespace(ctl=ctl2, sync=sync2)
+    app2._show_default_play = lambda t, **kw: sg.App._show_default_play(
+        app2, t, **kw)
+    assert sg.App._show_default_play(app2, "9.mp4", forced=True) is False
+    assert sync2.video_state == "playing" \
+        and sync2.current_video == "2.mp4" \
+        and sync2._fallback_active is False and sync2._forced is True
+
+
 def test_set_video_mode_method(monkeypatch):
     """App._set_video_mode：改运行时 cfg（琴键热路径即时读）+ obs 段单键
     合并落盘（不洗 host 等既有键）；default 全局单值顶掉旧默认、与同槽
@@ -709,6 +908,8 @@ class _ResetCtl:
         return True
     def loop_for(self, f):                          # 借真实现（只摸 self.cfg）
         return obs_ctrl.ObsController.loop_for(self, f)
+    def default_for(self, f):
+        return obs_ctrl.ObsController.default_for(self, f)
 
 
 def _wait(cond, sec=3.0):

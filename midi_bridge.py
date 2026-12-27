@@ -534,12 +534,13 @@ class MidiIn:
         self._on_f8 = on_f8
         self._on_sysex = on_sysex
         self._cb = _Proc(self._dispatch)   # 必须持有引用，防止回调被 GC
+        self._closing = False        # 本方 close 中：MIM_CLOSE 回调不算死亡；
+                                     # 回调可能早于 open_in 返回，须先初始化
+        self._dead = False           # MIM_CLOSE（非本方 close）=口已掉线
         h, err = open_in(idx, self._cb)    # 专线上限时打开（主线程不陪葬）
         if h is None:
             sys.exit(err)
         self._h = h
-        self._closing = False        # 本方 close 中：MIM_CLOSE 回调不算死亡
-        self._dead = False           # MIM_CLOSE（非本方 close）=口已掉线
         self._done = collections.deque()   # 已完成的缓冲头地址 (addr, errored)
         self._done_lock = threading.Lock()
         self._scheduled = False
@@ -568,6 +569,10 @@ class MidiIn:
             self._hdrs.append((hdr, buf))
 
     def _dispatch(self, h, msg, inst, p1, p2):
+        # 本方已进入关闭：驱动收尾窗口内迟到的消息一律不再派发——共享
+        # 常驻 note_handler 后旧口尾流不得改写新口的 C2 事务/强显状态
+        if self._closing:
+            return
         # 回调线程零重活：longdata 只入队+按需派工，取字节/重投在专线
         if msg in (_MIM_DATA, _MIM_MOREDATA):
             status = p1 & 0xFF
@@ -684,6 +689,11 @@ class TransportSync:
         self.video_state = "stopped"
         self.current_video = None   # 最近成功触发的视频文件名（仅展示用）
         self._fallback_active = False   # 在播的是默认回落（poll 豁免判它）
+        # 网页「强显」保持（VJ 页点击时走带停着也能播起来）：只豁免 poll
+        # 的无脉冲暂停分支；走带一启动（on_clock 首帧）/暂停/停止/黑场/
+        # 全停/新触发即清（play/resume/回零到首帧时码或后续动作才清，
+        # 防命令发出到首帧间断流窗误暂停），之后完全回归 R5 走带跟随。
+        self._forced = False
         # 曲终自动停标记：watch 判到条目结束→停走带期间置标记，走带断流按
         # 「正常曲终」处理（循环/默认背景不暂停，规则3）；非该窗口的走带
         # 中断=手动暂停/停止（循环/默认也冻结，规则5）。标记不按时间过期：
@@ -706,6 +716,7 @@ class TransportSync:
             self.video_state = state
             if state != "paused":
                 self._manual_paused = False
+            self._forced = False
 
     def note_seen(self):
         with self._lock:
@@ -721,6 +732,7 @@ class TransportSync:
             self._fallback_active = False
             self._blackout = True
             self._manual_paused = False
+            self._forced = False
 
     def converge_stopped(self):
         """非显式黑场的收敛（无默认/默认缺失/改名清屏）：state 回 stopped
@@ -730,6 +742,7 @@ class TransportSync:
             self.current_video = None
             self._fallback_active = False
             self._manual_paused = False
+            self._forced = False
 
     def blackout_active(self):
         with self._lock:
@@ -746,11 +759,22 @@ class TransportSync:
         with self._lock:
             return self._end_stop_at > 0.0
 
-    def mark_manual(self):
+    def mark_manual(self, clear_forced=True):
         """用户手动走带动作（本软件暂停/停止/播放/回零）：解除曲终标记
-        ——随后的断流按手动暂停处理（规则5）。"""
+        ——随后的断流按手动暂停处理（规则5）。clear_forced=True（默认，
+        暂停/停止）同时解除强显保持；play/resume/回零传 False：命令发出
+        到首帧 MTC 脉冲之间仍有断流窗口，提前清会让 poll 把强显视频暂停
+        （定位点 play 的 GOTO 等待窗必现），交给 on_clock 首帧脉冲清。"""
         with self._lock:
             self._end_stop_at = 0.0
+            if clear_forced:
+                self._forced = False
+
+    def clear_forced(self):
+        """只清强显保持、不动曲终窗口（曲终窗内用户仍按停止：窗口归 R3
+        保住循环/默认背景，强显一遍停的保持交给 poll 正常冻结）。"""
+        with self._lock:
+            self._forced = False
 
     def manual_paused(self):
         with self._lock:
@@ -761,6 +785,8 @@ class TransportSync:
         with self._lock:
             self._enabled = True
             self._last_pulse = now
+            # 走带真的跑起来了：强显保持交还走带跟随（之后断流按 R5 暂停）
+            self._forced = False
             # 曲终标记后走带又持续播放了 GRACE 秒：停走带指令没生效，
             # 这不是正常曲终，标记作废（之后的停/暂停按手动处理）
             if self._end_stop_at and now - self._end_stop_at > ENTRY_END_GRACE:
@@ -775,29 +801,33 @@ class TransportSync:
             self._enabled = False
             self._last_pulse = 0.0
 
-    def note_playing(self, target):
+    def note_playing(self, target, forced=False):
         """触发落地（note worker 成功后）：先落 current_video 再翻 playing
         （poll 的循环豁免判定读它，反序的微窗口会把刚触发的循环视频当旧
-        槽位暂停掉）；回落旗标同步清零（音符触发=回落态终结）。"""
+        槽位暂停掉）；回落旗标同步清零（音符触发=回落态终结）。
+        forced=True 仅网页强显用：走带停着时豁免 poll 无脉冲暂停。"""
         with self._lock:
             self.current_video = target
             self.video_state = "playing"
             self._fallback_active = False
             self._blackout = False
             self._manual_paused = False
+            self._forced = bool(forced)
 
-    def fallback_start(self, target):
+    def fallback_start(self, target, forced=False):
         """默认回落起播（ENDED 看守/回零收敛共用）：playing+回落旗标——
         poll 的走带暂停豁免判旗标（该槽位自身 loop 标记 False，loop_for
         判不到它）。不碰曲终标记：该标记只由真正的条目结束路径
         （mark_entry_end）打——把「此刻无脉冲」当曲终会把手动停止伪装成
-        曲终窗口，循环/默认背景在手动停止后反而继续播（规则5）。"""
+        曲终窗口，循环/默认背景在手动停止后反而继续播（规则5）。
+        forced=True 仅网页强显默认档用（同 note_playing）。"""
         with self._lock:
             self.current_video = target
             self.video_state = "playing"
             self._fallback_active = True
             self._blackout = False
             self._manual_paused = False
+            self._forced = bool(forced)
 
     def fallback_end(self):
         """回落态终结（UI 改档热应用等写点）：只清回落旗标，不动
@@ -843,6 +873,11 @@ class TransportSync:
         if not enabled:
             return
         if not live and self.video_state == "playing":
+            with self._lock:
+                forced = self._forced
+            if forced:
+                return          # 网页强显保持：走带停着也先播（走带启动/
+                                # 手动走带动作/新信号清标志后回归 R5）
             end_stop = self.entry_end_pending()     # 曲终自动停窗口
             # 幕间循环/默认回落视频：曲终自动停（entry_end 窗口）不随走带
             # 暂停——保持到新的 VJ 信号（规则3）；手动暂停/停止（窗口外）
@@ -923,6 +958,7 @@ class TransportSync:
                 return "declined"
             cur, t_note = self.current_video, self._last_note
             fb = self._fallback_active
+            forced = self._forced
         self._fallback_probe_at = now
         if fb:
             # 在屏默认源自检：looping 丢失/被外力停掉后画面会停在黑场，
@@ -939,7 +975,7 @@ class TransportSync:
                             or self.current_video != cur
                             or self._last_note != t_note):
                         return "declined"   # 往返期间新触发已接管：归它
-                self.fallback_start(target)
+                self.fallback_start(target, forced=forced)
                 self.on_event("默认 VJ 停在片尾 → 已重起循环")
                 return "fallback"
             if busy[0] or getattr(self.ctl, "_media_gen", None) != gen:
@@ -992,7 +1028,7 @@ class TransportSync:
                         or self.video_state != "playing"
                         or self.current_video != cur):
                     return "declined"
-            self.fallback_start(target)
+            self.fallback_start(target, forced=forced)
             self.on_event("视频播完 → 默认 VJ 循环")
             return "fallback"
         if busy[0] or getattr(self.ctl, "_media_gen", None) != gen \
@@ -1068,11 +1104,12 @@ class TransportSync:
                 self.video_state = new
                 if new != "paused":
                     self._manual_paused = False
+                self._forced = False
                 return True
         return False
 
 
-def note_handler(ctl, sync, report=print):
+def note_handler(ctl, sync, report=print, on_force_default=None):
     """音符→OBS 动作的标准处理器；report 输出事件行（print 或 GUI 日志）。
     winmm 回调线程只记带入队，OBS 网络动作由内部串行工作线程执行——
     回调里做网络会拖住同一端口的时钟投递（winmm 按序回调），时钟停
@@ -1087,7 +1124,10 @@ def note_handler(ctl, sync, report=print):
     每条事件在**到达时**带上 C2 快照与序号（不读 worker 处理时的全局
     状态），避免历史音符被按后来的 C2 状态误判。
     取消入口挂在返回函数的 .cancel_transaction 属性上（停止/回零/全停/
-    换工程调用）；note-off 判定同样经 .note_off 属性挂载。"""
+    换工程调用）；note-off 判定同样经 .note_off 属性挂载。
+    网页强显入口挂在 .force_show 属性上（VJ 页每格按钮）：语义=无 C2 的
+    直接触发，先同步取消 C2 事务再进同一 worker 串行（不与预载/提交
+    抢隐藏侧）；默认档走 on_force_default（App 的 _show_default_play）。"""
     q = queue.Queue()
     lock = threading.Lock()
     st = {
@@ -1095,6 +1135,8 @@ def note_handler(ctl, sync, report=print):
         "gen": 0,           # 事务代际：取消/新事务递增，作废在途提交
         "target": None,     # 事务内已选目标（名义文件名）
         "started": 0.0,     # 本事务开启时刻（走带停止沿的取消只清它之前的）
+        "force_gen": 0,     # 强显代际：取消/102/新强显递增，作废在飞/排队强显
+        "force_at": 0.0,    # 最近一次强显点击时刻（走带停止沿沿规则同 C2）
     }
 
     def snapshot():
@@ -1115,10 +1157,13 @@ def note_handler(ctl, sync, report=print):
             q.put(("open", None, (True, gen)))
             return
         if note in NOTE_MAP:
-            if NOTE_MAP[note] is None and ctl is not None:
-                # 102 熄屏=黑场安全阀：回调线程同步作废在途媒体提交
-                # （worker 可能正卡在 C2 提交等首帧里，最多 8s）
-                ctl.bump_media_gen()
+            if NOTE_MAP[note] is None:
+                # 102 熄屏=黑场安全阀：回调线程同步作废在途媒体提交与
+                # 在飞/排队强显（worker 可能正卡在 C2 提交等首帧里，最多 8s）
+                with lock:
+                    st["force_gen"] += 1
+                if ctl is not None:
+                    ctl.bump_media_gen()
             # 磁吸窗（note_seen）由 worker 触发分支记——C2 组合预载不换
             # 画面不得记（复审 R2 语义），判定后才知情
             snap = snapshot()
@@ -1143,22 +1188,42 @@ def note_handler(ctl, sync, report=print):
             q.put(("commit", target, (False, gen)))
 
     def cancel_transaction(why="取消", before=None):
-        """停止/回零/全停/换工程/熄屏：中止事务，不提交、不卡键。
-        before=走带停止沿的时戳：该沿之后才开启的新事务不归这次取消管
-        （QF 断流要 250ms 才被识别，期间用户合法按下的下一段预载不能被
-        误杀）。"""
+        """停止/回零/全停/换工程/熄屏/换口：中止 C2 事务与在飞/排队强显，
+        不提交、不卡键。before=走带停止沿的时戳：该沿之后才开启的新事务/
+        新强显不归这次取消管（QF 断流要 250ms 才被识别，期间用户合法按下
+        的下一段预载/强显不能被误杀）。"""
         with lock:
-            if before is not None and st["started"] > before:
-                return
-            had = st["held"] or st["target"] is not None
-            st["held"] = False
-            st["target"] = None
-            st["gen"] += 1
-        if ctl is not None:
+            c2_skip = before is not None and st["started"] > before
+            had = False
+            if not c2_skip:
+                had = st["held"] or st["target"] is not None
+                st["held"] = False
+                st["target"] = None
+                st["gen"] += 1
+            if before is None or st["force_at"] <= before:
+                st["force_gen"] += 1
+        if not c2_skip and ctl is not None:
             ctl.bump_media_gen()     # 作废已发往 OBS 的在途提交
             ctl.clear_pending_preload()   # 紫框「待提交」随之消隐
         if had:
             report("C2 预载事务已%s" % why)
+
+    def force_show(note):
+        """网页 VJ 格「强显」：同步作废在途 C2 事务与旧强显（代际递增/
+        bump_media_gen → 等首帧的提交快速退出、迟到 C2 off 不再提交旧目标、
+        旧强显在飞回滚），再把 force 事件投进同一 worker 串行执行（不直接
+        调 set_media，避免与提交收尾抢隐藏侧）。返回 False=非法槽位/服务
+        未就绪。"""
+        if ctl is None or sync is None \
+                or not isinstance(NOTE_MAP.get(note), str):
+            return False
+        cancel_transaction("强显取消")
+        with lock:
+            gen = st["gen"]
+            fgen = st["force_gen"]
+            st["force_at"] = time.time()
+        q.put(("force", note, (False, gen, fgen)))
+        return True
 
     pending = []
 
@@ -1177,17 +1242,19 @@ def note_handler(ctl, sync, report=print):
                         nxt = q.get_nowait()
                     except queue.Empty:
                         break
-                    ok_pair = (kind0 == "slot" and nxt[0] == "slot"
+                    ok_pair = (kind0 in ("slot", "force")
+                               and nxt[0] in ("slot", "force")
                                and not snap0[0] and not nxt[2][0]
                                # 102 熄屏是黑场安全阀：绝不参与合并
                                and NOTE_MAP.get(_n0) is not None
                                and NOTE_MAP.get(nxt[1]) is not None)
                     if ok_pair:
-                        ev = nxt          # 两个普通触发：留最新
-                        continue
+                        ev = nxt          # 两个直接触发：留最新（force 同
+                        continue          # 普通触发；最新事件定 forced）
                     pending.append(nxt)   # 其它事件按序排队，本轮后处理
                     break
-                kind, note, (held_at_arrival, gen) = ev
+                kind, note, extra = ev
+                held_at_arrival, gen = extra[0], extra[1]
                 if kind == "open":
                     continue            # 开事务本身不动作（目标由槽位音符选）
                 if kind == "cancel":
@@ -1197,6 +1264,9 @@ def note_handler(ctl, sync, report=print):
                     continue
                 if kind == "commit":
                     _commit(note, gen)
+                    continue
+                if kind == "force":
+                    _force(note, extra[2] if len(extra) > 2 else None)
                     continue
                 _slot(note, held_at_arrival, gen)
             except Exception as e:
@@ -1280,6 +1350,61 @@ def note_handler(ctl, sync, report=print):
             pass
         ctl.clear_pending_preload()   # 紫框不能停在「待提交」骗人
 
+    def _force(note, fgen=None):
+        """网页强显落地：按点击时的当前配置分流档位（不信前端旧行）。
+        默认档（且非循环）必须走默认上屏口——其 loop_for=False，若走
+        set_media 会被当一遍停、换条目/回零时被重启；其余档位与普通直接
+        触发同路（set_media + note_playing，forced=True 让走带停着也能播）。
+        fgen=本次强显代际：排队期间/在飞期间被后续取消（换歌/回零/全停/
+        102/新强显）即作废——set_media/show_default 传 guard 回滚，不冒充
+        上屏、不把代际推进度写给全停核验窗。"""
+        target = NOTE_MAP[note]
+        if target is None:
+            return
+
+        def alive():
+            if fgen is None:
+                return True
+            with lock:
+                return fgen == st["force_gen"]
+
+        if not alive():
+            report("强显 %d → %s 已作废（后续操作优先）" % (note, target))
+            return
+        sync.note_seen()
+        if ctl.default_for(target) and not ctl.loop_for(target):
+            if on_force_default is not None:
+                res = on_force_default(target, guard=alive)
+                if res:
+                    report("强显 %d → 默认 VJ %s" % (note, target))
+                elif res is not None and alive():
+                    report("强显 %d → %s失败：%s"
+                           % (note, target, ctl.last_error or "未知原因"))
+                elif res is not None:
+                    report("强显 %d → 默认 VJ 已作废（后续操作优先）" % note)
+                return
+            gen = getattr(ctl, "_media_gen", None)
+            busy = [False]
+            ok = ctl.show_default(guard_gen=gen, busy=busy, guard=alive)
+            if ok:
+                sync.fallback_start(target, forced=True)
+                report("强显 %d → 默认 VJ %s" % (note, target))
+            elif not alive():
+                report("强显 %d → 默认 VJ 已作废（后续操作优先）" % note)
+            else:
+                report("强显 %d → 默认 VJ 失败：%s"
+                       % (note, ctl.last_error or "未知原因"))
+            return
+        ok = ctl.set_media(target, ctl.loop_for(target), guard=alive)
+        if ok:
+            sync.note_playing(target, forced=True)
+            report("强显 %d → %s" % (note, target))
+        elif not alive():
+            report("强显 %d → %s 已作废（后续操作优先）" % (note, target))
+        else:
+            report("强显 %d → %s 失败：%s"
+                   % (note, target, ctl.last_error or "未知原因"))
+
     def _slot(note, held_at_arrival, gen):
         target = NOTE_MAP[note]
         if target is not None and held_at_arrival:
@@ -1335,6 +1460,7 @@ def note_handler(ctl, sync, report=print):
     on_note.note_off = on_note_off
     on_note.cc = on_cc
     on_note.cancel_transaction = cancel_transaction
+    on_note.force_show = force_show
     return on_note
 
 

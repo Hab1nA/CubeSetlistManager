@@ -344,7 +344,7 @@ class ObsController:
 
     # ---- 对外动作（永不抛） ----
 
-    def set_media(self, file_rel, loop, guard_gen=None):
+    def set_media(self, file_rel, loop, guard_gen=None, guard=None):
         """切到 file_rel 从头播放；loop=True 即幕间循环模式。A/B 双源换切
         （无黑闪）：文件先装载到隐藏侧（装载不可见；同值合并不重载——
         预载过的槽位零装载开销），显式 RESTART 从头起播（不赌
@@ -352,27 +352,41 @@ class ObsController:
         等真正起播、再关旧侧——旧画面持续在屏直到新画面就绪，消除单源
         换文件的重载空窗（黑闪根因，2026-11-22 改双源；11-23 加预载）。
         guard_gen=调用方快照的媒体代际：入锁后不符即作废（熄屏/全停已
-        递增代际，黑场后迟到的回落不得重新上屏）；音符触发不传——新的
-        显式触发允许点亮黑场。"""
+        递增代际，黑场后迟到的回落不得重新上屏）；guard=可选作废判定回调
+        （网页强显在飞期间被后续换歌/回零/全停取消时，等待起播/关旧侧
+        阶段即中止并回滚到换切前画面，不递增代际、不冒充上屏）；音符触发
+        不传——新的显式触发允许点亮黑场。"""
         path = self._abs_path(file_rel)
         if path is None:
             self.last_error = "视频文件不存在：%s" % file_rel
             return False
-        def do(ws):
+
+        def alive():
             if guard_gen is not None and guard_gen != self._media_gen:
+                return False
+            return guard is None or bool(guard())
+
+        def do(ws):
+            if not alive():
                 raise _Abort()
             new_name = self._hidden_name()
             self._load_hidden(ws, new_name, path, loop)
+            if not alive():
+                # 装载往返期被取消：新侧未上屏，清隐藏记账（源清空由
+                # clear_pending_preload 线程/下次装载负责）
+                self._hidden_file = None
+                self._hidden_path = None
+                raise _Abort()
             ws.request("TriggerMediaInputAction", {
                 "inputName": new_name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
-            waited[0] = self._swap(ws, new_name, restart=True)
+            waited[0] = self._swap(ws, new_name, restart=True, guard=alive)
             # 显式触发上屏=最新意图：作废在途的默认上屏/预载提交（它们
             # 已排队等锁、代际快照更旧；不递增会把旧默认盖到新视频上）
             self._media_gen += 1
         waited = [None]
         ok = self._act(file_rel + ("（循环）" if loop else ""), do,
-                       abort_ok=guard_gen is not None)
+                       abort_ok=guard_gen is not None or guard is not None)
         if ok and waited[0] is False:
             # ERROR=源明确起不来：不得谎报 playing（坏文件/不支持编码），
             # 让回落看守按「无在播视频」补默认或收敛
@@ -864,12 +878,14 @@ class ObsController:
             self.last_error = ("默认 VJ 文件不存在：%s"
                                % self.cfg.get("videoDefault"))
 
-    def _show_default_locked(self, ws, guard_gen=None, pause=False):
+    def _show_default_locked(self, ws, guard_gen=None, pause=False, guard=None):
         """默认 VJ 上屏（调用方持 _act 锁）：D 源已预载则只换可见性；
         未预载/配置已变则先装载；已在屏=从头 RESTART（回零语义）。
         pause=同锁内把 D 停到首帧（手动暂停态换条目：内容换新但保持暂停，
-        避免 pause 落到刚上屏的新 cue 上）。"""
-        if guard_gen is not None and guard_gen != self._media_gen:
+        避免 pause 落到刚上屏的新 cue 上）；guard=可选作废判定回调（网页
+        强显默认档在飞被取消时，等待/换切阶段中止并回滚）。"""
+        if (guard_gen is not None and guard_gen != self._media_gen) \
+                or (guard is not None and not guard()):
             raise _Abort()
         if self.commit_live():
             # C2 提交在途且仍有效（开新侧到收尾）：默认上屏必须让路——
@@ -897,12 +913,12 @@ class ObsController:
             ws.request("TriggerMediaInputAction", {
                 "inputName": name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"})
-            waited = self._wait_playing(ws, name)
+            waited = self._wait_playing(ws, name, guard=guard)
             if waited is False:
                 raise _MediaFail("默认视频未能起播（OBS 报错）：%s"
                                  % os.path.basename(path))
         else:
-            waited = self._swap(ws, name, restart=True)
+            waited = self._swap(ws, name, restart=True, guard=guard)
             if waited is False:
                 # OBS 明确 ERROR（坏文件/不支持编码）：按业务失败上报，
                 # 让调用方收敛/提示，不能谎报已上屏（R1 的兜底也救不了
@@ -910,15 +926,18 @@ class ObsController:
                 raise _MediaFail("默认视频未能起播（OBS 报错）：%s"
                                  % os.path.basename(path))
         if pause and waited is True:
+            if guard is not None and not guard():
+                raise _Abort()
             # 同锁内按名暂停 D：调用方在 show 之后再发 pause 会打到可能
             # 已换上的新 cue 上（锁竞争）；起播未知（超时）不暂停
             ws.request("TriggerMediaInputAction", {
                 "inputName": name,
                 "mediaAction": "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"})
 
-    def show_default(self, guard_gen=None, pause=False, busy=None):
+    def show_default(self, guard_gen=None, pause=False, busy=None, guard=None):
         """把默认 VJ 切上屏（规则 2/6/7/8）：D 源常驻预载，换切无装载
-        空窗。guard_gen=媒体代际守卫（回落用：黑场后迟到的回落作废）。
+        空窗。guard_gen=媒体代际守卫（回落用：黑场后迟到的回落作废）；
+        guard=可选作废判定回调（强显默认档在飞被后续操作取消时中止/回滚）。
         缺配置/文件缺失=业务失败（只记 last_error，不断 OBS 连接）。
         pause=上屏后同锁内暂停（保持用户暂停态换内容）；busy=[bool] 出参：
         True=因有效 C2 提交在途让路（不是业务失败，调用方不得收敛/熄屏）。"""
@@ -928,7 +947,7 @@ class ObsController:
             return False
         def do(ws):
             try:
-                self._show_default_locked(ws, guard_gen, pause)
+                self._show_default_locked(ws, guard_gen, pause, guard)
             except _Busy:
                 if busy is not None:
                     busy[0] = True
@@ -1005,7 +1024,7 @@ class ObsController:
         # 重载即失效就绪缓存：残留态（上一文件的 ENDED/游标>0）不得误报
         self._ready_cache = (0.0, None, False)
 
-    def _swap(self, ws, new_name, restart=False):
+    def _swap(self, ws, new_name, restart=False, guard=None):
         """可见性换切到 new_name：先开新侧（旧侧还压着画面，装载/起播都
         不可见），等新侧 PLAYING 再关旧侧——装载期旧画面持续在屏，无空窗。
         开新侧即翻活动侧记账：断链恰在换切半途（新侧已开旧侧未关）时，
@@ -1013,6 +1032,8 @@ class ObsController:
         等不到 PLAYING（大文件超时/静图/错误态）2 秒后照常收尾：最坏退化
         为旧画面多停 2 秒，不卡死切换。返回 _wait_playing 结果：
         True=已起播 / False=OBS 明确 ERROR / None=等待超时（未知）。
+        guard=可选作废判定回调（等待起播/关旧侧期间代际失效即回滚到换切
+        前画面并抛 _Abort，不关旧侧、不冒充成功）。
         z 序不管理：新侧在上=装载期透明透
         出旧画面，在下=关旧侧时新侧已在播，两种摆位都无黑帧。"""
         scene = ws.request("GetCurrentProgramScene")["currentProgramSceneName"]
@@ -1039,12 +1060,9 @@ class ObsController:
             # 等首帧/回落维护若抛错断开，也不得残留「待提交」假象）
             self._hidden_file = None
             self._hidden_path = None
-        waited = self._wait_playing(ws, new_name)
-        if waited is False:
-            # OBS 明确 ERROR：新侧起不来。**不得关旧侧**——否则在播的
-            # 循环/旧视频被一个坏文件毁掉，状态面却还记着旧的在播，
-            # 默认又被循环门挡住（黑屏到下一次停走带）。关回新侧并恢复
-            # 活动侧记账，旧画面原样保留
+
+        def _rollback_new():
+            """关回新侧并还原活动侧记账（旧侧尚未关，画面保持原样）。"""
             try:
                 ws.request("SetSceneItemEnabled", {
                     "sceneName": scene, "sceneItemId": new_id,
@@ -1053,7 +1071,25 @@ class ObsController:
                 pass
             self._active = prev_active
             self._last_video_side = prev_video_side
+
+        def _alive():
+            return guard is None or bool(guard())
+
+        try:
+            waited = self._wait_playing(ws, new_name, guard=guard)
+        except _Abort:
+            _rollback_new()
+            raise
+        if waited is False:
+            # OBS 明确 ERROR：新侧起不来。**不得关旧侧**——否则在播的
+            # 循环/旧视频被一个坏文件毁掉，状态面却还记着旧的在播，
+            # 默认又被循环门挡住（黑屏到下一次停走带）。关回新侧并恢复
+            # 活动侧记账，旧画面原样保留
+            _rollback_new()
             return False
+        if not _alive():
+            _rollback_new()
+            raise _Abort()
         if old_id is not None:
             ws.request("SetSceneItemEnabled", {
                 "sceneName": scene, "sceneItemId": old_id,
@@ -1062,16 +1098,38 @@ class ObsController:
                 # 默认源被换下（现在隐藏）：按当前配置恢复默认预载，
                 # 保证下一次切默认仍是预载换切（规则 7）
                 self._reconcile_default(ws)
+        if not _alive():
+            # 关旧侧往返期内被取消：把现场回滚到换切前（开旧侧、关新侧、
+            # 还原活动侧记账），由后续取消方按自己的语义接管
+            if old_id is not None:
+                try:
+                    ws.request("SetSceneItemEnabled", {
+                        "sceneName": scene, "sceneItemId": old_id,
+                        "sceneItemEnabled": True})
+                except (ObsError, OSError):
+                    pass
+            try:
+                ws.request("SetSceneItemEnabled", {
+                    "sceneName": scene, "sceneItemId": new_id,
+                    "sceneItemEnabled": False})
+            except (ObsError, OSError):
+                pass
+            self._active = prev_active
+            self._last_video_side = prev_video_side
+            raise _Abort()
         return waited
 
-    def _wait_playing(self, ws, name, timeout=2.0):
+    def _wait_playing(self, ws, name, timeout=2.0, guard=None):
         """等新侧真正起播（装载+解码开）再关旧侧；拿不到 PLAYING（超时/
         静图/错误态）照常收尾（旧画面多停 timeout 秒，不卡死切换）。持
         _act 锁最长约 timeout 秒——切换期间其它 OBS 动作排队等（切换优先
         于走带暂停）；单请求 timeout 收紧到 0.5s，防 OBS 假死时单次请求
-        5s 阻塞越出 deadline（审计 P2-6）。"""
+        5s 阻塞越出 deadline（审计 P2-6）。guard=可选作废判定回调：失效
+        时立即抛 _Abort（不等满窗，调用方负责回滚）。"""
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if guard is not None and not guard():
+                raise _Abort()
             r = ws.request("GetMediaInputStatus", {"inputName": name},
                            timeout=0.5)
             st = r.get("mediaState")
@@ -1080,6 +1138,8 @@ class ObsController:
             if st == "OBS_MEDIA_STATE_ERROR":
                 return False    # 明确起不来（坏文件/不支持编码）：别等满窗
             time.sleep(0.02)
+        if guard is not None and not guard():
+            raise _Abort()
         return None             # 超时=慢起播未知：沿用旧口径照常收尾
 
     def _item_id(self, ws, scene, name):

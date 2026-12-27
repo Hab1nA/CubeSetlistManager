@@ -717,6 +717,7 @@ class App:
         self._load_lock = threading.Lock()  # 装载代际守卫的校验+写原子化
         root.report_callback_exception = self._on_ui_error
         self.ctl = self.sync = self.port = self.ctrl = self.watch = None
+        self._vj_note = None          # 常驻 VJ 音符处理器（不依赖 MIDI 口）
         self.clock_port = None
         self.mtc = None                 # 时码解码器（启动线程构造，_watch 读计数）
         self._startup_done = False       # 门控 _apply_ports：启动期禁热切换
@@ -1039,12 +1040,10 @@ class App:
                     clock_timeout=mb.CLOCK_TIMEOUT)
                 self.watch.set_armed(True)   # 常备武装：曲尾自动停走带（未定义
                                              # 行为=播完停止），逐曲行为决定切否
+                self._vj_handler()
                 try:
                     if self.vj_hint:
-                        self.port = mb.MidiIn(
-                            self.vj_hint,
-                            mb.note_handler(self.ctl, self.sync,
-                                            report=self.q.put))
+                        self.port = mb.MidiIn(self.vj_hint, self._vj_note)
                     else:
                         self.q.put("VJ 触发监听已停用")
                 except SystemExit as e:  # 没有端口/被占用：只废 VJ 触发这一项
@@ -2618,8 +2617,10 @@ class App:
             if target and sync is not None \
                     and getattr(sync, "_fallback_active", False) \
                     and not ctl.default_for(cur):
+                # 强显保持随默认热切继承（停走带时新默认不被 poll 冻帧）
                 res = self._show_default_play(
-                    target, mark=mark)
+                    target, mark=mark,
+                    forced=getattr(sync, "_forced", False))
                 if res:
                     self.q.put("默认 VJ 已切换")
                 elif res is not None:
@@ -2630,7 +2631,8 @@ class App:
                         >= mb.CLOCK_TIMEOUT:
                     sync.mark_entry_end()   # 走带停着补背景：断流不暂停
                 res = self._show_default_play(
-                    target, mark=mark)
+                    target, mark=mark,
+                    forced=getattr(sync, "_forced", False))
                 if res:
                     self.q.put("默认 VJ 已上屏")
                 elif res is not None:
@@ -4361,6 +4363,10 @@ class App:
             self.q.put("端口名称已保存，启动完成后自动热切换")
             return
         if self.ctl is not None and self.sync is not None:
+            if self.port is not None:
+                # 常驻 note_handler 复用：旧口关闭前显式取消在途 C2 事务
+                # （与旧「每口新建 handler 天然清态」同口径）
+                self._vj_cancel_transaction("换口取消")
             try:
                 if self.port is not None:
                     self.port.close()
@@ -4371,10 +4377,7 @@ class App:
                 self.q.put("VJ 监听已停用")
             else:
                 try:
-                    self.port = mb.MidiIn(
-                        self.vj_hint,
-                        mb.note_handler(self.ctl, self.sync,
-                                        report=self.q.put))
+                    self.port = mb.MidiIn(self.vj_hint, self._vj_handler())
                     self.q.put("VJ 监听已切换：%s" % self.port.name)
                 except SystemExit as e:
                     self.q.put("VJ 监听未启动：%s" % e)
@@ -4459,6 +4462,7 @@ class App:
             # VJ 触发口（热拔掉线先收尾并入「未打开」重开）
             if self.port is not None and self.port.dead:
                 self.q.put("VJ 触发口已掉线，自动重开")
+                self._vj_cancel_transaction("换口取消")
                 try:
                     self.port.close()
                 except Exception:
@@ -4467,10 +4471,7 @@ class App:
             if (self.ctl is not None and self.sync is not None
                     and self.vj_hint and self.port is None):
                 try:
-                    self.port = mb.MidiIn(
-                        self.vj_hint,
-                        mb.note_handler(self.ctl, self.sync,
-                                        report=self.q.put))
+                    self.port = mb.MidiIn(self.vj_hint, self._vj_handler())
                     self.q.put("VJ 监听已自动接上：%s" % self.port.name)
                 except SystemExit:
                     pass
@@ -4553,9 +4554,15 @@ class App:
         self._vj_op_at = time.time()   # 本软件走带动作：回零检测守卫窗
         if self.sync is not None:
             if action == "stop" and self.sync.entry_end_pending():
-                pass                    # 曲终自动停：保留曲终窗口（规则3）
+                # 曲终自动停：保留曲终窗口（规则3）；强显保持仍按手动
+                # 停止清掉（循环/默认由曲终窗豁免，一遍停交 poll 冻结）
+                self.sync.clear_forced()
             else:
-                self.sync.mark_manual()  # 手动走带动作：解除曲终窗口（规则5）
+                # 手动走带动作：解除曲终窗口（规则5）。play/resume/回零不
+                # 提前清强显保持（命令发出到首帧时码之间仍有断流窗，提前清
+                # 会被 poll 暂停；交给 on_clock 首帧脉冲清）；pause/stop 立即清
+                self.sync.mark_manual(
+                    clear_forced=action not in ("play", "resume", "rewind"))
             if action == "rewind":
                 # 回零是「操作停走带」不是手动暂停：随后的断流保持循环/
                 # 默认背景（规则6）。先按暂停再回零由 _vj_reset_stage 的
@@ -4615,8 +4622,9 @@ class App:
             # 回零清台=用户最新意图，允许点亮黑场（此前已发生的熄屏不算更新
             # 意图：代际快照在本次动作之后取；排队期间新到的触发/熄屏才作废）
             if target:
-                res = self._show_default_play(target, allow_blackout=True,
-                                              mark=t_mark)
+                res = self._show_default_play(
+                    target, allow_blackout=True, mark=t_mark,
+                    forced=getattr(sync, "_forced", False))
                 if res:
                     self.q.put("回零 → 默认 VJ 循环")
                     return
@@ -4688,7 +4696,8 @@ class App:
             daemon=True).start()
 
     def _show_default_play(self, target, keep_paused=False,
-                           allow_blackout=False, mark=None):
+                           allow_blackout=False, mark=None, forced=False,
+                           guard=None):
         """默认 VJ 上屏统一口（规则 1/2/6/7/8）：先把 sync 落成回落态，再
         动 OBS——poll 的暂停分支不会在换切窗口把刚上屏的 D 冻住；换切期间
         若被 poll 暂停且不是用户暂停则补一次 PLAY 自愈；失败还原状态面
@@ -4698,7 +4707,10 @@ class App:
         keep_paused=上屏后立即暂停（手动暂停态换条目的 R2 让位：内容换新、
         暂停保持）；allow_blackout=回零清台是用户最新意图，允许点亮黑场；
         mark=调用方检查时的 _last_note 快照（调用方检查→本函数之间完成的
-        新触发必须作废本次默认上屏）。"""
+        新触发必须作废本次默认上屏）；forced=网页强显（走带停着也保持播，
+        走带启动/暂停停止/黑场/新信号即清，之后回归 R5）；
+        guard=可选作废判定回调（强显默认档在飞被后续取消时透传给
+        ctl.show_default 回滚）。"""
         ctl, sync = self.ctl, self.sync
         if ctl is None:
             return False
@@ -4721,16 +4733,22 @@ class App:
             with sync._lock:
                 prev = (sync.video_state, sync.current_video,
                         sync._fallback_active, sync._manual_paused,
-                        sync._end_stop_at)
-            sync.fallback_start(target)    # 状态先行：含 _manual_paused 清位
+                        sync._end_stop_at, getattr(sync, "_forced", False))
+            sync.fallback_start(target, forced=forced)    # 状态先行：含
+            #                     _manual_paused 清位
         busy = [False]
-        ok = ctl.show_default(guard_gen=gen, busy=busy, pause=keep_paused)
+        if guard is None:
+            ok = ctl.show_default(guard_gen=gen, busy=busy, pause=keep_paused)
+        else:
+            ok = ctl.show_default(guard_gen=gen, busy=busy, pause=keep_paused,
+                                  guard=guard)
         if not ok:
             # 有效提交在途时任何默认上屏失败都按「让路」：屏上可能正是
             # 提交中新开的视频，按业务失败兜底会把它熄掉；提交失败后
             # 回落看守会重试（文件真缺则下一拍按业务失败收敛）
             superseded = (getattr(ctl, "_media_gen", None) != gen
                           or busy[0]
+                          or (guard is not None and not guard())
                           or getattr(ctl, "commit_live",
                                      lambda: False)())
             if sync is not None:
@@ -4742,7 +4760,7 @@ class App:
                             and sync.current_video == target):
                         (sync.video_state, sync.current_video,
                          sync._fallback_active, sync._manual_paused,
-                         sync._end_stop_at) = prev
+                         sync._end_stop_at, sync._forced) = prev
             if busy[0] and sync is not None:
                 # 有效提交让路：记住意图（连同用户/全停代际与提交成功计数），
                 # 提交失败/取消后由 _watch 重试一次；成功则丢弃
@@ -4766,6 +4784,7 @@ class App:
                     if sync.current_video == target and sync._fallback_active:
                         sync.video_state = "paused"
                         sync._manual_paused = True
+                        sync._forced = False
                 self._vj_default_pending = None
                 return True
             try:
@@ -4813,10 +4832,11 @@ class App:
             if getattr(sync, "_last_note", 0.0) != t_mark \
                     or seq != getattr(self, "_vj_leave_seq", 0):
                 return
-            # 手动暂停：内容也要让位（旧一遍停不得跨条目），但保持暂停
-            res = self._show_default_play(target,
-                                          keep_paused=manual_paused,
-                                          mark=t_mark)
+            # 手动暂停：内容也要让位（旧一遍停不得跨条目），但保持暂停；
+            # 强显保持随默认让位继承（停走带时新默认不被 poll 冻首帧）
+            res = self._show_default_play(
+                target, keep_paused=manual_paused, mark=t_mark,
+                forced=getattr(sync, "_forced", False))
             if res:
                 self.q.put("换条目 → 默认 VJ 循环")
             elif res is not None:
@@ -4824,13 +4844,56 @@ class App:
 
         threading.Thread(target=apply, daemon=True).start()
 
+    def _vj_handler(self):
+        """常驻 VJ 音符处理器（只依赖 ctl/sync，不依赖 MidiIn）：VJ 链
+        构造时无条件建一次；MidiIn 开/热切/自愈都复用它。网页强显因此在
+        未配 VJ 端口时也可用，端口重开不丢 C2 事务状态。"""
+        h = getattr(self, "_vj_note", None)
+        if h is None and self.ctl is not None and self.sync is not None:
+            h = self._vj_note = mb.note_handler(
+                self.ctl, self.sync, report=self.q.put,
+                on_force_default=self._vj_force_default)
+        return h
+
+    def _vj_force_default(self, target, guard=None):
+        """强显默认档（note_handler force 事件回调）：走统一默认上屏口，
+        允许点亮黑场、落 forced 保持（停走带时也能播）；guard 透传取消
+        判定（强显在飞被后续操作作废时回滚）。"""
+        return self._show_default_play(target, allow_blackout=True, forced=True,
+                                       guard=guard)
+
+    def _vj_force_show(self, note):
+        """VJ 页每格「强显」（/vjshow 端点，Tk 线程）：校验后把请求投给
+        note_handler 的 .force_show（同步取消 C2 事务 + 同 worker 串行），
+        不在主线程碰 OBS 网络。返回 None=已受理；str=错误文案。"""
+        if self.ctl is None or self.sync is None:
+            return "VJ 服务未就绪"
+        if not isinstance(note, int) or not 72 <= note <= 101:
+            return "参数应为 note(72..101)"
+        if not isinstance(mb.NOTE_MAP.get(note), str):
+            return "该槽位不是视频"
+        if hasattr(self.ctl, "is_connected") and not self.ctl.is_connected():
+            return "OBS 未连接"
+        handler = getattr(self, "_vj_note", None)
+        if handler is None:
+            port = getattr(self, "port", None)
+            handler = getattr(port, "_on_note", None) if port is not None \
+                else None
+        if handler is None or not hasattr(handler, "force_show"):
+            return "VJ 触发服务未就绪"
+        if not handler.force_show(note):
+            return "强显请求未受理"
+        return None
+
     def _vj_cancel_transaction(self, why, before=None):
         """C2 预载事务取消（停止/回零/全停/换工程/熄屏同源）：不让
         迟到的 C2 off 把旧目标推上屏，也不让 C2 卡在按住态。
         before=走带停止沿时戳：沿之后才开的新事务不取消（断流识别延迟
         内的合法新预载）。"""
         port = self.port
-        fn = getattr(port, "_on_note", None) if port is not None else None
+        fn = getattr(self, "_vj_note", None)
+        if fn is None:
+            fn = getattr(port, "_on_note", None) if port is not None else None
         cb = getattr(fn, "cancel_transaction", None)
         if cb is not None:
             try:
